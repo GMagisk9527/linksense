@@ -194,7 +194,7 @@ return view.extend({
 
 		o = s.option(form.Value, 'probe_timeout_ms', _('Probe timeout (ms)'));
 		o.datatype = 'range(1,2000)';
-		o.default = '120';
+		o.default = '250';
 
 		s.option(form.Flag, 'no_probe', _('Disable ICMP probing')).default = '0';
 

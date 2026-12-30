@@ -33,7 +33,7 @@ impl Default for Config {
                 Ipv4Addr::new(119, 29, 29, 29),
             ],
             interval_ms: 250,
-            probe_timeout_ms: 120,
+            probe_timeout_ms: 250,
             duration_secs: None,
             once: false,
             csv: false,
@@ -61,7 +61,7 @@ OPTIONS:
   --ifb <NAME>            Optional ingress IFB interface (e.g. ifb0)
   --targets <IP,IP,...>   Comma-separated IPv4 reflectors (default: 223.5.5.5,223.6.6.6,119.29.29.29)
   --interval-ms <MS>      Sampling interval in ms (default: 250, min: 50)
-  --probe-timeout-ms <MS> Per-tick ICMP wait timeout (default: 120)
+  --probe-timeout-ms <MS> Per-tick ICMP wait timeout (default: 250)
   --duration <SEC>        Stop after SEC seconds (default: run until interrupted)
   --once                  Print startup checks + one sample (2 intervals) and exit
   --csv                   Output CSV rows to stdout

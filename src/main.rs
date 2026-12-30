@@ -15,7 +15,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use config::parse_args;
-use controller::{DirectionDecision, DirectionInput, LinkMode, ShadowController};
+use controller::{
+    resolve_direction_delays, DirectionDecision, DirectionInput, LinkMode, ShadowController,
+};
 use logger::{LogLevel, Logger};
 use netlink::linux::{get_ifindex, NetlinkQdiscClient};
 use netlink::QdiscSnapshot;
@@ -215,13 +217,29 @@ fn write_status_atomic(path: &str, json: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn should_log_transition(dec: &DirectionDecision, prev_mode: LinkMode) -> Option<LogLevel> {
+fn should_log_transition(
+    dec: &DirectionDecision,
+    prev_mode: LinkMode,
+    prev_logged_cap: Option<f64>,
+) -> Option<LogLevel> {
     if dec.mode != prev_mode {
         return Some(LogLevel::Info);
     }
     match dec.reason {
         "capture_isp_bloat" | "cut_isp_bloat" | "hold_local_queue" | "relax_to_free" => {
             Some(LogLevel::Info)
+        }
+        "shadow_track_bloat" => {
+            let moved = match (prev_logged_cap, dec.cap_mbps) {
+                (Some(prev), Some(cur)) => (cur - prev).abs() >= 2.0,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if moved {
+                Some(LogLevel::Info)
+            } else {
+                Some(LogLevel::Debug)
+            }
         }
         "ramp_clean_sat" | "relax_idle" => Some(LogLevel::Debug),
         _ => None,
@@ -362,10 +380,12 @@ fn main() {
     let mut last_tick = Instant::now();
     let mut last_status_write: Option<Instant> = None;
     let mut last_modes = (LinkMode::Free, LinkMode::Free);
+    let mut last_logged_caps: (Option<f64>, Option<f64>) = (None, None);
     let mut last_bypass = (BypassStatus::NoShaper, BypassStatus::NoShaper);
     let mut last_offload = offload_state.clone();
     let mut tick: u64 = 0;
     let mut silent_probe_streak: u32 = 0;
+    let mut owd_silent_ticks: u32 = 0;
     let mut last_err_log: Option<Instant> = None;
     let mut peak_rss_kb: u64 = read_rss_kb().unwrap_or(0);
     let mut max_rx_mbps: f64 = 0.0;
@@ -462,8 +482,31 @@ fn main() {
         let ifb_q_drops_d = curr_ifb_q.drops.saturating_sub(prev_ifb_q.drops);
         prev_ifb_q = curr_ifb_q.clone();
 
-        let dl_delay = sample.dl_owd_delta_ms.or(sample.rtt_delta_ms);
-        let ul_delay = sample.ul_owd_delta_ms.or(sample.rtt_delta_ms);
+        let has_owd_capable = prober
+            .as_ref()
+            .map(|p| p.target_capabilities().iter().any(|(_, m)| *m == "ts"))
+            .unwrap_or(false);
+        if sample.owd_replies > 0 {
+            if owd_silent_ticks >= 12 {
+                log.info("probe", &format!("OWD replies recovered after {owd_silent_ticks} missed ticks"));
+            }
+            owd_silent_ticks = 0;
+        } else if has_owd_capable {
+            owd_silent_ticks = owd_silent_ticks.saturating_add(1);
+            if owd_silent_ticks == 12 {
+                log.warn("probe", "OWD reflector silent for 12 ticks; enabling asymmetry-gated RTT fallback");
+            }
+        }
+        let (dl_delay, ul_delay) = resolve_direction_delays(
+            sample.dl_owd_delta_ms,
+            sample.ul_owd_delta_ms,
+            sample.rtt_delta_ms,
+            rates.rx_mbps,
+            rates.tx_mbps,
+            has_owd_capable,
+            owd_silent_ticks,
+            12,
+        );
 
         let b_tx = bypass_tx.evaluate(
             curr_wan_q.is_shaping_capable(),
@@ -504,6 +547,7 @@ fn main() {
 
         let dl_dec = dl_ctrl.step(DirectionInput {
             rate_mbps: rates.rx_mbps,
+            peer_rate_mbps: rates.tx_mbps,
             delay_delta_ms: dl_delay,
             has_local_qdisc: curr_ifb_q.is_shaping_capable(),
             local_backlog_bytes: curr_ifb_q.backlog,
@@ -511,13 +555,14 @@ fn main() {
         });
         let ul_dec = ul_ctrl.step(DirectionInput {
             rate_mbps: rates.tx_mbps,
+            peer_rate_mbps: rates.rx_mbps,
             delay_delta_ms: ul_delay,
             has_local_qdisc: curr_wan_q.is_shaping_capable(),
             local_backlog_bytes: curr_wan_q.backlog,
             local_drops_delta: wan_q_drops_d,
         });
 
-        if let Some(lvl) = should_log_transition(&dl_dec, last_modes.0) {
+        if let Some(lvl) = should_log_transition(&dl_dec, last_modes.0, last_logged_caps.0) {
             log.log(
                 lvl,
                 "ctrl",
@@ -532,8 +577,11 @@ fn main() {
                     dl_dec.reason
                 ),
             );
+            if lvl == LogLevel::Info {
+                last_logged_caps.0 = dl_dec.cap_mbps;
+            }
         }
-        if let Some(lvl) = should_log_transition(&ul_dec, last_modes.1) {
+        if let Some(lvl) = should_log_transition(&ul_dec, last_modes.1, last_logged_caps.1) {
             log.log(
                 lvl,
                 "ctrl",
@@ -548,6 +596,9 @@ fn main() {
                     ul_dec.reason
                 ),
             );
+            if lvl == LogLevel::Info {
+                last_logged_caps.1 = ul_dec.cap_mbps;
+            }
         }
 
         if tick % cfg.offload_check_every == 0 {

@@ -17,7 +17,7 @@ start_service() {
 	config_get ifb main ifb ''
 	config_get targets main targets ''
 	config_get interval_ms main interval_ms '250'
-	config_get probe_timeout_ms main probe_timeout_ms '120'
+	config_get probe_timeout_ms main probe_timeout_ms '250'
 	config_get csv_file main csv_file ''
 	config_get status_file main status_file '/var/run/linksense/status.json'
 	config_get log_file main log_file '/tmp/linksense.log'

@@ -1,4 +1,4 @@
-//! Zero-config dual-signal bottleneck-capture state machine (V1.1, shadow mode only).
+//! Zero-config dual-signal bottleneck-capture state machine (V1.2, shadow mode only).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkMode {
@@ -18,10 +18,44 @@ impl LinkMode {
 #[derive(Debug, Clone, Copy)]
 pub struct DirectionInput {
     pub rate_mbps: f64,
+    pub peer_rate_mbps: f64,
     pub delay_delta_ms: Option<f64>,
     pub has_local_qdisc: bool,
     pub local_backlog_bytes: u32,
     pub local_drops_delta: u32,
+}
+
+/// Resolves directional queuing delay deltas without cross-contaminating UL/DL
+/// during transient OWD misses or strongly asymmetric RTT-only traffic.
+pub fn resolve_direction_delays(
+    dl_owd_delta_ms: Option<f64>,
+    ul_owd_delta_ms: Option<f64>,
+    rtt_delta_ms: Option<f64>,
+    rx_mbps: f64,
+    tx_mbps: f64,
+    has_owd_capable: bool,
+    owd_silent_ticks: u32,
+    owd_fallback_after_ticks: u32,
+) -> (Option<f64>, Option<f64>) {
+    if dl_owd_delta_ms.is_some() || ul_owd_delta_ms.is_some() {
+        return (dl_owd_delta_ms, ul_owd_delta_ms);
+    }
+    // Wait out transient drops/timeouts on a confirmed OWD reflector rather than
+    // feeding bidirectional RTT bloat into the wrong direction.
+    if has_owd_capable && owd_silent_ticks < owd_fallback_after_ticks {
+        return (None, None);
+    }
+    let dl = if tx_mbps >= 5.0 && tx_mbps >= rx_mbps * 4.0 {
+        None
+    } else {
+        rtt_delta_ms
+    };
+    let ul = if rx_mbps >= 5.0 && rx_mbps >= tx_mbps * 4.0 {
+        None
+    } else {
+        rtt_delta_ms
+    };
+    (dl, ul)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -123,7 +157,9 @@ impl ShadowController {
         let congested = delta.is_some_and(|d| d >= self.cong_delta_ms);
         let calm = delta.is_some_and(|d| d <= self.clear_delta_ms);
         let local_busy = inp.has_local_qdisc && (inp.local_backlog_bytes > 4096 || inp.local_drops_delta > 0);
-        let active = inp.rate_mbps >= self.load_floor_mbps;
+        // Ignore pure TCP ACK return traffic (up to ~4.5% of peer direction rate).
+        let effective_floor = self.load_floor_mbps.max(inp.peer_rate_mbps * 0.045);
+        let active = inp.rate_mbps >= effective_floor;
 
         if !active {
             self.idle_ticks = self.idle_ticks.saturating_add(1);
@@ -186,11 +222,23 @@ impl ShadowController {
                     "capture_isp_bloat"
                 }
                 LinkMode::Locked => {
-                    let cur = self.cap_mbps.unwrap_or(basis);
-                    let next = (cur.min(basis) * self.cut_factor).max(self.min_cap_mbps);
-                    self.cap_mbps = Some(next);
-                    self.last_cap_mbps = Some(next);
-                    "cut_isp_bloat"
+                    if !inp.has_local_qdisc {
+                        // In read-only shadow mode we do not actually throttle traffic,
+                        // so repeating closed-loop 0.85x cuts collapses cap to min_cap_mbps.
+                        // Smoothly track the observed bloated-rate knee instead.
+                        let est = (basis * self.capture_factor).max(self.min_cap_mbps);
+                        let cur = self.cap_mbps.unwrap_or(est);
+                        let next = (cur * 0.75 + est * 0.25).max(self.min_cap_mbps);
+                        self.cap_mbps = Some(next);
+                        self.last_cap_mbps = Some(next);
+                        "shadow_track_bloat"
+                    } else {
+                        let cur = self.cap_mbps.unwrap_or(basis);
+                        let next = (cur.min(basis) * self.cut_factor).max(self.min_cap_mbps);
+                        self.cap_mbps = Some(next);
+                        self.last_cap_mbps = Some(next);
+                        "cut_isp_bloat"
+                    }
                 }
             };
             self.cooldown = self.cooldown_ticks;
@@ -235,6 +283,7 @@ mod tests {
         // Low load with spike -> ignored
         let d0 = c.step(DirectionInput {
             rate_mbps: 0.8,
+            peer_rate_mbps: 0.0,
             delay_delta_ms: Some(40.0),
             has_local_qdisc: false,
             local_backlog_bytes: 0,
@@ -246,6 +295,7 @@ mod tests {
         // Ramp tick before token-bucket burst (like real 55M -> 103.6M trace)
         c.step(DirectionInput {
             rate_mbps: 55.0,
+            peer_rate_mbps: 1.5,
             delay_delta_ms: Some(0.5),
             has_local_qdisc: false,
             local_backlog_bytes: 0,
@@ -255,6 +305,7 @@ mod tests {
         // Start burst triggers capture based on smoothed mean (~79.3M), not single 103.6M spike.
         let d1 = c.step(DirectionInput {
             rate_mbps: 103.6,
+            peer_rate_mbps: 2.0,
             delay_delta_ms: Some(28.3),
             has_local_qdisc: true,
             local_backlog_bytes: 0,
@@ -269,6 +320,7 @@ mod tests {
         // Local queue busy -> do NOT cut!
         let d2 = c.step(DirectionInput {
             rate_mbps: 68.0,
+            peer_rate_mbps: 1.5,
             delay_delta_ms: Some(20.0),
             has_local_qdisc: true,
             local_backlog_bytes: 12_000,
@@ -276,6 +328,101 @@ mod tests {
         });
         assert_eq!(d2.reason, "hold_local_queue");
         assert!((d2.cap_mbps.unwrap() - expected).abs() < 1e-6);
+
+        // Active shaper with clean local queue -> still performs closed-loop cut.
+        let mut saw_cut = false;
+        let mut d3 = d2;
+        for _ in 0..4 {
+            d3 = c.step(DirectionInput {
+                rate_mbps: 68.0,
+                peer_rate_mbps: 1.5,
+                delay_delta_ms: Some(22.0),
+                has_local_qdisc: true,
+                local_backlog_bytes: 0,
+                local_drops_delta: 0,
+            });
+            if d3.reason == "cut_isp_bloat" {
+                saw_cut = true;
+            }
+        }
+        assert!(saw_cut);
+        assert!(d3.cap_mbps.unwrap() < expected);
+    }
+
+    #[test]
+    fn shadow_mode_tracks_bloat_knee_instead_of_collapsing_to_floor() {
+        let mut c = ShadowController::default();
+        // Initial capture during ramp-up at ~55M -> 80.9M
+        c.step(DirectionInput {
+            rate_mbps: 55.4,
+            peer_rate_mbps: 1.2,
+            delay_delta_ms: Some(0.5),
+            has_local_qdisc: false,
+            local_backlog_bytes: 0,
+            local_drops_delta: 0,
+        });
+        let first = c.step(DirectionInput {
+            rate_mbps: 80.9,
+            peer_rate_mbps: 1.8,
+            delay_delta_ms: Some(31.8),
+            has_local_qdisc: false,
+            local_backlog_bytes: 0,
+            local_drops_delta: 0,
+        });
+        assert_eq!(first.mode, LinkMode::Locked);
+
+        // Replay 120 ticks (~30s) of sustained 103.6M ISP bloat in shadow mode.
+        let mut last = first;
+        for _ in 0..120 {
+            last = c.step(DirectionInput {
+                rate_mbps: 103.6,
+                peer_rate_mbps: 2.3,
+                delay_delta_ms: Some(60.0),
+                has_local_qdisc: false,
+                local_backlog_bytes: 0,
+                local_drops_delta: 0,
+            });
+        }
+        let cap = last.cap_mbps.unwrap();
+        assert!(cap > 88.0 && cap < 93.0, "expected ~91.2 Mbps knee, got {cap}");
+        assert!(matches!(last.reason, "shadow_track_bloat" | "cooldown"));
+    }
+
+    #[test]
+    fn ack_return_traffic_and_rtt_fallback_do_not_falsely_lock_ul() {
+        // Transient OWD drop on confirmed Type-13 reflector must not feed RTT bloat to UL/DL.
+        assert_eq!(
+            resolve_direction_delays(None, None, Some(115.2), 103.6, 2.4, true, 1, 12),
+            (None, None)
+        );
+        // Persistent OWD outage or RTT-only mode gates out asymmetric direction.
+        assert_eq!(
+            resolve_direction_delays(None, None, Some(115.2), 103.6, 2.4, true, 12, 12),
+            (Some(115.2), None)
+        );
+        assert_eq!(
+            resolve_direction_delays(None, None, Some(40.0), 1.5, 45.0, false, 0, 12),
+            (None, Some(40.0))
+        );
+        // Real OWD samples pass through unmodified.
+        assert_eq!(
+            resolve_direction_delays(Some(85.8), Some(0.9), Some(82.6), 103.6, 3.1, true, 0, 12),
+            (Some(85.8), Some(0.9))
+        );
+
+        // Even if delay spikes reach UL, ~2.8 Mbps TCP ACK return traffic during
+        // 103.6 Mbps download stays below the 4.5% peer ACK floor.
+        let mut ul = ShadowController::default();
+        let d = ul.step(DirectionInput {
+            rate_mbps: 2.8,
+            peer_rate_mbps: 103.6,
+            delay_delta_ms: Some(115.0),
+            has_local_qdisc: false,
+            local_backlog_bytes: 0,
+            local_drops_delta: 0,
+        });
+        assert_eq!(d.mode, LinkMode::Free);
+        assert_eq!(d.reason, "idle");
     }
 
     #[test]
@@ -283,6 +430,7 @@ mod tests {
         let mut c = ShadowController::default();
         let d1 = c.step(DirectionInput {
             rate_mbps: 50.0,
+            peer_rate_mbps: 1.0,
             delay_delta_ms: Some(25.0),
             has_local_qdisc: false,
             local_backlog_bytes: 0,
@@ -295,6 +443,7 @@ mod tests {
         for _ in 0..4 {
             last = c.step(DirectionInput {
                 rate_mbps: 42.0,
+                peer_rate_mbps: 1.0,
                 delay_delta_ms: Some(2.0),
                 has_local_qdisc: false,
                 local_backlog_bytes: 0,
@@ -311,6 +460,7 @@ mod tests {
         for _ in 0..60 {
             let d = c.step(DirectionInput {
                 rate_mbps: 0.2,
+                peer_rate_mbps: 0.0,
                 delay_delta_ms: Some(0.0),
                 has_local_qdisc: false,
                 local_backlog_bytes: 0,
@@ -326,6 +476,7 @@ mod tests {
         for _ in 0..100 {
             last_idle = c.step(DirectionInput {
                 rate_mbps: 0.2,
+                peer_rate_mbps: 0.0,
                 delay_delta_ms: Some(0.0),
                 has_local_qdisc: false,
                 local_backlog_bytes: 0,

@@ -39,7 +39,7 @@ flowchart LR
   - 优先发送 **ICMP Type 13（时间戳请求）** 拆分上下行 `ΔOWD`
   - 目标不响应 Type 13 时，自动按目标回退 **ICMP Type 8（Echo 请求）** 测 RTT
   - 取健康反射点中的最小 `Δ`，配合快降慢升的基线追踪抑制单点抖动
-- **免手填影子状态机（V1.1）**：使用 4 拍活跃速率平滑窗口做初始捕获（抑制运营商令牌桶起速突发）、延长空闲保持并记住 `last_cap`，支持终端/CSV 审计日志以及 `--status-file` 原子 JSON 输出（约 `1 Hz`，供 LuCI 读取）。
+- **免手填影子状态机（V1.2）**：使用 4 拍活跃速率平滑窗口，支持单向延迟归因保护（OWD 瞬时丢包或强非对称下载时不会用 RTT 污染上行）、过滤纯 TCP ACK 回包（对向速率 `4.5%` 动态门槛），并在只读影子模式下平滑追踪拥塞拐点而非开环跌穿 `2.00 Mbps`；支持终端/CSV 审计日志与 `--status-file` 原子 JSON（约 `1 Hz`，供 LuCI 读取）。
 
 ## 分载兼容性
 
@@ -52,7 +52,7 @@ flowchart LR
 发布 `v*` tag 后，可在 [GitHub Releases](https://github.com/GMagisk9527/linksense/releases) 下载对应架构的 `.apk`（`aarch64_cortex-a53` 或 `x86_64`）：
 
 ```sh
-apk add --allow-untrusted linksense-0.1.3-aarch64_cortex-a53.apk luci-app-linksense-0.1.3-all.apk
+apk add --allow-untrusted linksense-0.1.4-aarch64_cortex-a53.apk luci-app-linksense-0.1.4-all.apk
 ```
 
 安装后默认关闭（`enabled '0'`），可在 LuCI 后台 **「服务 → LinkSense」**（内置简体中文翻译）或通过 UCI 启用：
@@ -95,7 +95,7 @@ ssh root@<路由器IP> 'chmod +x /tmp/linksense && /tmp/linksense --iface wan --
 | `--ifb <NAME>` | 可选的下行 IFB 接口名（如 `ifb0`） | 无 |
 | `--targets <IP,...>` | 逗号分隔的 IPv4 ICMP 反射点 | `223.5.5.5,223.6.6.6,119.29.29.29` |
 | `--interval-ms <MS>` | 采样间隔（毫秒，最小 `50`） | `250` |
-| `--probe-timeout-ms <MS>` | 每拍 ICMP 等待超时（毫秒） | `120` |
+| `--probe-timeout-ms <MS>` | 每拍 ICMP 等待超时（毫秒） | `250` |
 | `--duration <SEC>` | 运行 `SEC` 秒后自动退出 | 持续运行 |
 | `--once` | 打印启动检测与 1 拍样本后退出 | 关闭 |
 | `--csv` | 向标准输出打印 CSV 行 | 关闭 |
