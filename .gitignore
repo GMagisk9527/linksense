@@ -1,0 +1,15 @@
+# Rust build artifacts
+/target/
+
+# Raw measurements & logs (may contain network identifiers)
+*.csv
+*.log
+*.pcap
+*.pcapng
+
+# Local secrets / backups / temporary files
+*.bak
+*.orig
+*.env
+.DS_Store
+Thumbs.db
