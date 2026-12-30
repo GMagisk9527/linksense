@@ -1,4 +1,4 @@
-//! Zero-config dual-signal bottleneck-capture state machine (V2.3, deadlock-free AIMD).
+//! Zero-config dual-signal bottleneck-capture state machine (V2.4, daily-use debounce).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkMode {
@@ -80,6 +80,7 @@ pub struct ShadowController {
     active_idx: usize,
     smooth_mbps: f64,
     cooldown: u32,
+    capture_streak: u32,
     clean_sat_streak: u32,
     local_hold_streak: u32,
     idle_ticks: u32,
@@ -111,6 +112,7 @@ impl Default for ShadowController {
             active_idx: 0,
             smooth_mbps: 0.0,
             cooldown: 0,
+            capture_streak: 0,
             clean_sat_streak: 0,
             local_hold_streak: 0,
             idle_ticks: 0,
@@ -175,6 +177,7 @@ impl ShadowController {
         let active = inp.rate_mbps >= effective_floor;
 
         if !active {
+            self.capture_streak = 0;
             self.clean_sat_streak = 0;
             self.local_hold_streak = 0;
             self.idle_ticks = self.idle_ticks.saturating_add(1);
@@ -217,6 +220,7 @@ impl ShadowController {
         if congested {
             self.clean_sat_streak = 0;
             if local_busy {
+                self.capture_streak = 0;
                 // Sparse ICMP probes bypass elephant flows in fq_codel (~0-5 ms),
                 // so sustained large delay deltas (>= 20 ms for >= 4 ticks) indicate
                 // upstream ISP bloat even while the local qdisc is busy (dual-queue deadlock).
@@ -241,6 +245,14 @@ impl ShadowController {
             let basis = smooth.min(inp.rate_mbps);
             let reason = match self.mode {
                 LinkMode::Free => {
+                    // Require 3 consecutive congested ticks (~0.75 s) before entering
+                    // LOCKED so single-tick web bursts or ICMP jitter do not throttle
+                    // an otherwise healthy line during light daily browsing.
+                    self.capture_streak = self.capture_streak.saturating_add(1);
+                    if self.capture_streak < 3 {
+                        return self.decision("free_confirm");
+                    }
+                    self.capture_streak = 0;
                     let mut captured = (basis * self.capture_factor).max(self.min_cap_mbps);
                     if let Some(prev_cap) = self.last_cap_mbps {
                         // Gently bound burst overshoot using the previously learned cap.
@@ -289,6 +301,7 @@ impl ShadowController {
         }
 
         if self.mode == LinkMode::Locked && calm {
+            self.capture_streak = 0;
             self.local_hold_streak = 0;
             if let Some(cap) = self.cap_mbps {
                 if inp.rate_mbps >= cap * 0.80 {
@@ -322,6 +335,7 @@ impl ShadowController {
             return self.decision("locked_ok");
         }
 
+        self.capture_streak = 0;
         self.clean_sat_streak = 0;
         self.local_hold_streak = 0;
         self.decision(if self.mode == LinkMode::Free { "free_ok" } else { "locked_hold" })
@@ -368,7 +382,31 @@ mod tests {
             local_drops_delta: 0,
         });
 
-        // Start burst triggers capture based on smoothed mean (~79.3M), not single 103.6M spike.
+        // First 2 congested ticks only confirm; 3rd triggers capture using smoothed mean.
+        assert_eq!(
+            c.step(DirectionInput {
+                rate_mbps: 103.6,
+                peer_rate_mbps: 2.0,
+                delay_delta_ms: Some(28.3),
+                has_local_qdisc: true,
+                local_backlog_bytes: 0,
+                local_drops_delta: 0,
+            })
+            .reason,
+            "free_confirm"
+        );
+        assert_eq!(
+            c.step(DirectionInput {
+                rate_mbps: 103.6,
+                peer_rate_mbps: 2.0,
+                delay_delta_ms: Some(28.3),
+                has_local_qdisc: true,
+                local_backlog_bytes: 0,
+                local_drops_delta: 0,
+            })
+            .reason,
+            "free_confirm"
+        );
         let d1 = c.step(DirectionInput {
             rate_mbps: 103.6,
             peer_rate_mbps: 2.0,
@@ -379,7 +417,7 @@ mod tests {
         });
         assert_eq!(d1.mode, LinkMode::Locked);
         assert_eq!(d1.reason, "capture_isp_bloat");
-        let expected = ((55.0 + 103.6) / 2.0) * 0.88;
+        let expected = ((55.0 + 103.6 + 103.6 + 103.6) / 4.0) * 0.88;
         assert!((d1.cap_mbps.unwrap() - expected).abs() < 1e-6);
         assert_eq!(d1.last_cap_mbps, d1.cap_mbps);
 
@@ -427,14 +465,20 @@ mod tests {
             local_backlog_bytes: 0,
             local_drops_delta: 0,
         });
-        let first = c.step(DirectionInput {
-            rate_mbps: 80.9,
-            peer_rate_mbps: 1.8,
-            delay_delta_ms: Some(31.8),
-            has_local_qdisc: false,
-            local_backlog_bytes: 0,
-            local_drops_delta: 0,
-        });
+        let first = {
+            let mut d = c.decision("init");
+            for _ in 0..3 {
+                d = c.step(DirectionInput {
+                    rate_mbps: 80.9,
+                    peer_rate_mbps: 1.8,
+                    delay_delta_ms: Some(31.8),
+                    has_local_qdisc: false,
+                    local_backlog_bytes: 0,
+                    local_drops_delta: 0,
+                });
+            }
+            d
+        };
         assert_eq!(first.mode, LinkMode::Locked);
 
         // Replay 120 ticks (~30s) of sustained 103.6M ISP bloat in shadow mode.
@@ -494,14 +538,17 @@ mod tests {
     #[test]
     fn ramps_when_clean_and_holds_cap_longer_on_short_idle() {
         let mut c = ShadowController::default();
-        let d1 = c.step(DirectionInput {
-            rate_mbps: 50.0,
-            peer_rate_mbps: 1.0,
-            delay_delta_ms: Some(25.0),
-            has_local_qdisc: false,
-            local_backlog_bytes: 0,
-            local_drops_delta: 0,
-        });
+        let mut d1 = c.decision("init");
+        for _ in 0..3 {
+            d1 = c.step(DirectionInput {
+                rate_mbps: 50.0,
+                peer_rate_mbps: 1.0,
+                delay_delta_ms: Some(25.0),
+                has_local_qdisc: false,
+                local_backlog_bytes: 0,
+                local_drops_delta: 0,
+            });
+        }
         let cap0 = d1.cap_mbps.unwrap();
 
         let mut ramped = false;
@@ -561,17 +608,22 @@ mod tests {
     fn active_mode_flattens_ceiling_sawtooth_and_avoids_low_dip_cliff() {
         let mut c = ShadowController::with_min_cap(5.0);
         // Capture initial ISP bloat at 103.6M -> ceiling=103.6, cap=~91.2.
-        let cap0 = c
-            .step(DirectionInput {
-                rate_mbps: 103.6,
-                peer_rate_mbps: 2.5,
-                delay_delta_ms: Some(32.0),
-                has_local_qdisc: true,
-                local_backlog_bytes: 0,
-                local_drops_delta: 0,
-            })
-            .cap_mbps
-            .unwrap();
+        let mut cap0 = 0.0;
+        for _ in 0..3 {
+            if let Some(cap) = c
+                .step(DirectionInput {
+                    rate_mbps: 103.6,
+                    peer_rate_mbps: 2.5,
+                    delay_delta_ms: Some(32.0),
+                    has_local_qdisc: true,
+                    local_backlog_bytes: 0,
+                    local_drops_delta: 0,
+                })
+                .cap_mbps
+            {
+                cap0 = cap;
+            }
+        }
         assert!((cap0 - 103.6 * 0.88).abs() < 1e-6);
 
         // 40 clean saturated ticks (~10s) near ceiling must ramp gently (not past 103.6M!).
@@ -611,17 +663,60 @@ mod tests {
     }
 
     #[test]
-    fn breaks_dual_queue_deadlock_on_sustained_severe_bloat() {
+    fn ignores_single_tick_jitter_blip_before_capture() {
         let mut c = ShadowController::with_min_cap(5.0);
-        // Lock at 102.5M (just above ISP wire wall).
-        c.step(DirectionInput {
-            rate_mbps: 103.6,
-            peer_rate_mbps: 4.0,
-            delay_delta_ms: Some(26.0),
+        // Replay daily browsing blip: 29M @ +46.66ms for 1 tick -> must stay FREE.
+        let d1 = c.step(DirectionInput {
+            rate_mbps: 29.0,
+            peer_rate_mbps: 1.0,
+            delay_delta_ms: Some(46.66),
             has_local_qdisc: true,
             local_backlog_bytes: 0,
             local_drops_delta: 0,
         });
+        assert_eq!(d1.mode, LinkMode::Free);
+        assert_eq!(d1.reason, "free_confirm");
+        // Clean next tick resets streak.
+        let d2 = c.step(DirectionInput {
+            rate_mbps: 12.0,
+            peer_rate_mbps: 0.5,
+            delay_delta_ms: Some(1.0),
+            has_local_qdisc: true,
+            local_backlog_bytes: 0,
+            local_drops_delta: 0,
+        });
+        assert_eq!(d2.mode, LinkMode::Free);
+        assert_eq!(d2.reason, "free_ok");
+        // 3 consecutive congested ticks do capture.
+        let mut d3 = d2;
+        for _ in 0..3 {
+            d3 = c.step(DirectionInput {
+                rate_mbps: 100.0,
+                peer_rate_mbps: 2.5,
+                delay_delta_ms: Some(30.0),
+                has_local_qdisc: true,
+                local_backlog_bytes: 0,
+                local_drops_delta: 0,
+            });
+        }
+        assert_eq!(d3.mode, LinkMode::Locked);
+        assert_eq!(d3.reason, "capture_isp_bloat");
+    }
+
+    #[test]
+    fn breaks_dual_queue_deadlock_on_sustained_severe_bloat() {
+        let mut c = ShadowController::with_min_cap(5.0);
+        // Lock at 102.5M (just above ISP wire wall).
+        for _ in 0..3 {
+            c.step(DirectionInput {
+                rate_mbps: 103.6,
+                peer_rate_mbps: 4.0,
+                delay_delta_ms: Some(26.0),
+                has_local_qdisc: true,
+                local_backlog_bytes: 0,
+                local_drops_delta: 0,
+            });
+        }
         // Push cap up via several ticks to simulate sitting on the ISP wall at 102.5M.
         for _ in 0..4 {
             let d = c.step(DirectionInput {

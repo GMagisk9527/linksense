@@ -65,7 +65,7 @@ Output: `target/aarch64-unknown-linux-musl/release/linksense`
 Download the matching `.apk` (`aarch64_cortex-a53` or `x86_64`) from [GitHub Releases](https://github.com/GMagisk9527/linksense/releases) once a `v*` tag is published:
 
 ```sh
-apk add --allow-untrusted linksense-0.2.3-aarch64_cortex-a53.apk luci-app-linksense-0.2.3-all.apk
+apk add --allow-untrusted linksense-0.2.4-aarch64_cortex-a53.apk luci-app-linksense-0.2.4-all.apk
 # Optional for download (ingress) shaping via ifb0 in active mode (--shape):
 apk add kmod-ifb
 ```
