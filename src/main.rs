@@ -386,6 +386,7 @@ fn main() {
     let mut tick: u64 = 0;
     let mut silent_probe_streak: u32 = 0;
     let mut owd_silent_ticks: u32 = 0;
+    let mut last_loaded = (false, false);
     let mut last_err_log: Option<Instant> = None;
     let mut peak_rss_kb: u64 = read_rss_kb().unwrap_or(0);
     let mut max_rx_mbps: f64 = 0.0;
@@ -400,7 +401,7 @@ fn main() {
         let loop_start = Instant::now();
 
         let (sample, probe_events) = match prober.as_mut() {
-            Some(p) => p.probe_once(),
+            Some(p) => p.probe_once(last_loaded.0, last_loaded.1),
             None => (ProbeSample::default(), Vec::new()),
         };
         for (ip, lvl, msg) in probe_events {
@@ -450,6 +451,10 @@ fn main() {
         };
         let rates = curr_wan.delta_rates(prev_wan, dt);
         prev_wan = curr_wan;
+        last_loaded = (
+            rates.rx_mbps >= 2.0_f64.max(rates.tx_mbps * 0.045),
+            rates.tx_mbps >= 2.0_f64.max(rates.rx_mbps * 0.045),
+        );
         if rates.rx_mbps > max_rx_mbps {
             max_rx_mbps = rates.rx_mbps;
         }

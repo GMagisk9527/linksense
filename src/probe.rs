@@ -68,8 +68,9 @@ impl BaselineTracker {
         }
     }
 
-    /// Updates baseline and returns (sample - baseline). Drops fast, rises slowly.
-    pub fn update(&mut self, sample: f64) -> f64 {
+    /// Updates baseline while optionally freezing upward drift during active load
+    /// so prolonged standing bufferbloat cannot be absorbed into the baseline.
+    pub fn update_gated(&mut self, sample: f64, allow_rise: bool) -> f64 {
         let base = match self.value {
             None => {
                 self.value = Some(sample);
@@ -79,8 +80,10 @@ impl BaselineTracker {
                 let delta = sample - prev;
                 let next = if delta < 0.0 {
                     prev + self.alpha_down * delta
-                } else {
+                } else if allow_rise {
                     prev + self.alpha_up * delta
+                } else {
+                    prev
                 };
                 self.value = Some(next);
                 next
@@ -239,7 +242,11 @@ pub mod platform {
                 .collect()
         }
 
-        pub fn probe_once(&mut self) -> (ProbeSample, Vec<(Ipv4Addr, &'static str, String)>) {
+        pub fn probe_once(
+            &mut self,
+            dl_loaded: bool,
+            ul_loaded: bool,
+        ) -> (ProbeSample, Vec<(Ipv4Addr, &'static str, String)>) {
             let mut sent_info = Vec::with_capacity(self.targets.len());
             let start = Instant::now();
             let orig_utc = utc_ms_since_midnight();
@@ -346,15 +353,15 @@ pub mod platform {
                         }
                         t.supports_ts = Some(true);
                         t.ts_misses = 0;
-                        ul_deltas.push(t.ul_base.update(ul_raw));
-                        dl_deltas.push(t.dl_base.update(dl_raw));
+                        ul_deltas.push(t.ul_base.update_gated(ul_raw, !ul_loaded));
+                        dl_deltas.push(t.dl_base.update_gated(dl_raw, !dl_loaded));
                         rtts.push(rtt_ms);
-                        rtt_deltas.push(t.rtt_base.update(rtt_ms));
+                        rtt_deltas.push(t.rtt_base.update_gated(rtt_ms, !(dl_loaded || ul_loaded)));
                         entry.4 = true;
                         break;
                     } else if typ == 0 && !entry.2 {
                         rtts.push(rtt_ms);
-                        rtt_deltas.push(t.rtt_base.update(rtt_ms));
+                        rtt_deltas.push(t.rtt_base.update_gated(rtt_ms, !(dl_loaded || ul_loaded)));
                         entry.4 = true;
                         break;
                     }
@@ -418,7 +425,11 @@ pub mod platform {
             Vec::new()
         }
 
-        pub fn probe_once(&mut self) -> (ProbeSample, Vec<(Ipv4Addr, &'static str, String)>) {
+        pub fn probe_once(
+            &mut self,
+            _dl_loaded: bool,
+            _ul_loaded: bool,
+        ) -> (ProbeSample, Vec<(Ipv4Addr, &'static str, String)>) {
             (ProbeSample::default(), Vec::new())
         }
     }
@@ -445,10 +456,31 @@ mod tests {
     #[test]
     fn baseline_drops_fast_and_rises_slowly() {
         let mut b = BaselineTracker::new(0.5, 0.01);
-        assert_eq!(b.update(20.0), 0.0);
-        let d1 = b.update(60.0);
+        assert_eq!(b.update_gated(20.0, true), 0.0);
+        let d1 = b.update_gated(60.0, true);
         assert!((d1 - 39.6).abs() < 1e-6); // base rose only 0.4ms to 20.4ms
-        let d2 = b.update(10.0);
+        let d2 = b.update_gated(10.0, true);
         assert!((d2 - (-5.2)).abs() < 1e-6); // base dropped halfway to 15.2ms
+    }
+
+    #[test]
+    fn baseline_freezes_upward_under_load_and_still_drops_fast() {
+        let mut b = BaselineTracker::new(0.5, 0.005);
+        assert_eq!(b.update_gated(14.6, false), 0.0);
+        // Replay 400 ticks (~100s) of standing 139ms ISP bloat under load.
+        let mut last = 0.0;
+        for _ in 0..400 {
+            last = b.update_gated(139.0, false);
+        }
+        assert!(
+            (last - 124.4).abs() < 1e-6,
+            "baseline drifted during loaded bloat: delta={last}"
+        );
+        // Genuine lower RTT still pulls baseline down immediately.
+        let drop_delta = b.update_gated(12.0, false);
+        assert!((drop_delta - (-1.3)).abs() < 1e-6);
+        // Idle samples allow gentle recalibration for route/clock drift.
+        let idle_delta = b.update_gated(30.0, true);
+        assert!(idle_delta < 16.7 && idle_delta > 16.5);
     }
 }

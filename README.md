@@ -38,7 +38,7 @@ flowchart LR
 - **Multi-target ICMP probe**:
   - Sends **ICMP Type 13 (Timestamp Request)** to split uplink/downlink `ΔOWD`
   - Automatically falls back to **ICMP Type 8 (Echo Request)** RTT per target if Type 13 is dropped
-  - Tracks minimum `Δ` across healthy reflectors with fast-down / slow-up baseline tracking
+  - Tracks minimum `Δ` across healthy reflectors with fast-down / load-gated slow-up baseline tracking (freezes upward baseline drift under active load)
 - **Shadow bottleneck-capture state machine (V1.2)**: uses a 4-sample active-rate window, gates directional delay attribution (no RTT cross-contamination during transient OWD misses or heavy asymmetric ACK traffic), ignores pure TCP ACK return traffic (`4.5%` peer floor), and tracks the observed bloat knee smoothly in read-only shadow mode instead of collapsing to `2.00 Mbps`. Logs auditable reasons to stdout/CSV and atomically writes optional `--status-file` JSON (~1 Hz) for LuCI.
 
 ## Offload compatibility
@@ -65,7 +65,7 @@ Output: `target/aarch64-unknown-linux-musl/release/linksense`
 Download the matching `.apk` (`aarch64_cortex-a53` or `x86_64`) from [GitHub Releases](https://github.com/GMagisk9527/linksense/releases) once a `v*` tag is published:
 
 ```sh
-apk add --allow-untrusted linksense-0.1.4-aarch64_cortex-a53.apk luci-app-linksense-0.1.4-all.apk
+apk add --allow-untrusted linksense-0.1.5-aarch64_cortex-a53.apk luci-app-linksense-0.1.5-all.apk
 ```
 
 The service is disabled by default (`enabled '0'`). Enable it from **Services → LinkSense** (includes Simplified Chinese translation) or via UCI:

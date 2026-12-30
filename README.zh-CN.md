@@ -38,7 +38,7 @@ flowchart LR
 - **多目标 ICMP 探测**：
   - 优先发送 **ICMP Type 13（时间戳请求）** 拆分上下行 `ΔOWD`
   - 目标不响应 Type 13 时，自动按目标回退 **ICMP Type 8（Echo 请求）** 测 RTT
-  - 取健康反射点中的最小 `Δ`，配合快降慢升的基线追踪抑制单点抖动
+  - 取健康反射点中的最小 `Δ`，配合快降、有负载冻结上升的基线追踪抑制单点抖动与长期满载漂移
 - **免手填影子状态机（V1.2）**：使用 4 拍活跃速率平滑窗口，支持单向延迟归因保护（OWD 瞬时丢包或强非对称下载时不会用 RTT 污染上行）、过滤纯 TCP ACK 回包（对向速率 `4.5%` 动态门槛），并在只读影子模式下平滑追踪拥塞拐点而非开环跌穿 `2.00 Mbps`；支持终端/CSV 审计日志与 `--status-file` 原子 JSON（约 `1 Hz`，供 LuCI 读取）。
 
 ## 分载兼容性
@@ -52,7 +52,7 @@ flowchart LR
 发布 `v*` tag 后，可在 [GitHub Releases](https://github.com/GMagisk9527/linksense/releases) 下载对应架构的 `.apk`（`aarch64_cortex-a53` 或 `x86_64`）：
 
 ```sh
-apk add --allow-untrusted linksense-0.1.4-aarch64_cortex-a53.apk luci-app-linksense-0.1.4-all.apk
+apk add --allow-untrusted linksense-0.1.5-aarch64_cortex-a53.apk luci-app-linksense-0.1.5-all.apk
 ```
 
 安装后默认关闭（`enabled '0'`），可在 LuCI 后台 **「服务 → LinkSense」**（内置简体中文翻译）或通过 UCI 启用：
