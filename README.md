@@ -1,3 +1,5 @@
+**English** | [简体中文](README.zh-CN.md)
+
 # linksense
 
 Zero-config, link-sensing AQM observer and shadow controller for OpenWrt (`aarch64_cortex-a53`, ImmortalWrt 25.12+), written in **pure Rust (`std` only, zero external crates)**.
