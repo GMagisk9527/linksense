@@ -6,7 +6,9 @@ pub const QDISC_HANDLE_TBF: u32 = 0x0001_0000; // 1:
 pub const QDISC_HANDLE_FQ_CODEL: u32 = 0x0010_0000; // 10:
 pub const QDISC_HANDLE_INGRESS: u32 = 0xFFFF_0000; // ffff:
 pub const TC_H_ROOT: u32 = 0xFFFF_FFFF;
-pub const TC_H_INGRESS: u32 = 0xFFFF_FFF1;
+pub const TC_H_CLSACT: u32 = 0xFFFF_FFF1;
+pub const TC_H_CLSACT_INGRESS: u32 = 0xFFFF_FFF2;
+pub const MIRRED_FILTER_PRIO: u16 = 50_000;
 
 pub const RTM_NEWLINK: u16 = 16;
 pub const RTM_DELLINK: u16 = 17;
@@ -44,7 +46,7 @@ pub const TCA_FQ_CODEL_QUANTUM: u16 = 6;
 pub const TCA_MATCHALL_ACT: u16 = 2;
 pub const TCA_ACT_KIND: u16 = 1;
 pub const TCA_ACT_OPTIONS: u16 = 2;
-pub const TCA_MIRRED_PARMS: u16 = 1;
+pub const TCA_MIRRED_PARMS: u16 = 2;
 pub const TCA_EGRESS_REDIR: i32 = 1;
 pub const TC_ACT_STOLEN: i32 = 4;
 
@@ -185,14 +187,14 @@ pub fn build_fq_codel_child_msg(seq: u32, ifindex: i32) -> Vec<u8> {
     )
 }
 
-pub fn build_ingress_qdisc_msg(seq: u32, ifindex: i32) -> Vec<u8> {
+pub fn build_clsact_qdisc_msg(seq: u32, ifindex: i32) -> Vec<u8> {
     push_nlmsg(
         RTM_NEWQDISC,
         NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
         seq,
         |b| {
-            push_tcmsg(b, ifindex, QDISC_HANDLE_INGRESS, TC_H_INGRESS, 0);
-            push_nla(b, TCA_KIND, b"ingress\0");
+            push_tcmsg(b, ifindex, QDISC_HANDLE_INGRESS, TC_H_CLSACT, 0);
+            push_nla(b, TCA_KIND, b"clsact\0");
         },
     )
 }
@@ -218,7 +220,13 @@ pub fn build_mirred_redirect_filter_msg(seq: u32, wan_ifindex: i32, ifb_ifindex:
         NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
         seq,
         |b| {
-            push_tcmsg(b, wan_ifindex, 1, TC_H_INGRESS, matchall_eth_all_info(1));
+            push_tcmsg(
+                b,
+                wan_ifindex,
+                1,
+                TC_H_CLSACT_INGRESS,
+                matchall_eth_all_info(MIRRED_FILTER_PRIO),
+            );
             push_nla(b, TCA_KIND, b"matchall\0");
             push_nested(b, TCA_OPTIONS, |opt| {
                 push_nested(opt, TCA_MATCHALL_ACT, |acts| {
@@ -236,7 +244,13 @@ pub fn build_mirred_redirect_filter_msg(seq: u32, wan_ifindex: i32, ifb_ifindex:
 
 pub fn build_del_ingress_filter_msg(seq: u32, wan_ifindex: i32) -> Vec<u8> {
     push_nlmsg(RTM_DELTFILTER, NLM_F_REQUEST | NLM_F_ACK, seq, |b| {
-        push_tcmsg(b, wan_ifindex, 1, TC_H_INGRESS, matchall_eth_all_info(1));
+        push_tcmsg(
+            b,
+            wan_ifindex,
+            1,
+            TC_H_CLSACT_INGRESS,
+            matchall_eth_all_info(MIRRED_FILTER_PRIO),
+        );
         push_nla(b, TCA_KIND, b"matchall\0");
     })
 }
@@ -266,7 +280,12 @@ pub mod linux {
     const NETLINK_ROUTE: c_int = 0;
     const SOL_SOCKET: c_int = 1;
     const SO_RCVTIMEO: c_int = 20;
+    const SOL_NETLINK: c_int = 270;
+    const NETLINK_EXT_ACK: c_int = 11;
     const NLMSG_ERROR: u16 = 2;
+    const NLM_F_CAPPED: u16 = 0x0100;
+    const NLM_F_ACK_TLVS: u16 = 0x0200;
+    const NLMSGERR_ATTR_MSG: u16 = 1;
 
     #[repr(C)]
     struct SockAddrNl {
@@ -351,6 +370,16 @@ pub mod linux {
                     mem::size_of::<TimeVal>() as u32,
                 )
             };
+            let one: c_int = 1;
+            let _ = unsafe {
+                setsockopt(
+                    fd,
+                    SOL_NETLINK,
+                    NETLINK_EXT_ACK,
+                    &one as *const _ as *const c_void,
+                    mem::size_of::<c_int>() as u32,
+                )
+            };
             Ok(Self {
                 fd,
                 seq: 100,
@@ -415,7 +444,37 @@ pub mod linux {
                     if err == 0 {
                         return Ok(());
                     }
-                    return Err(io::Error::from_raw_os_error(-err));
+                    let nlflags = u16::from_ne_bytes([buf[6], buf[7]]);
+                    let nllen = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                    let mut ext_msg: Option<String> = None;
+                    if (nlflags & NLM_F_ACK_TLVS) != 0 && nllen <= n as usize {
+                        let mut off = 20 + 16; // errno(4) + echoed nlmsghdr(16)
+                        if (nlflags & NLM_F_CAPPED) == 0 && n as usize >= 24 {
+                            let orig_len = u32::from_ne_bytes([buf[20], buf[21], buf[22], buf[23]]) as usize;
+                            off = 20 + ((orig_len + 3) & !3);
+                        }
+                        while off + 4 <= nllen {
+                            let alen = u16::from_ne_bytes([buf[off], buf[off + 1]]) as usize;
+                            let atyp = u16::from_ne_bytes([buf[off + 2], buf[off + 3]]) & 0x3FFF;
+                            if alen < 4 || off + alen > nllen {
+                                break;
+                            }
+                            if atyp == NLMSGERR_ATTR_MSG {
+                                let raw = &buf[off + 4..off + alen];
+                                let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                                ext_msg = Some(String::from_utf8_lossy(&raw[..nul]).to_string());
+                                break;
+                            }
+                            off += (alen + 3) & !3;
+                        }
+                    }
+                    let base = io::Error::from_raw_os_error(-err);
+                    return match ext_msg {
+                        Some(m) if !m.is_empty() => {
+                            Err(io::Error::new(base.kind(), format!("{base}: {m}")))
+                        }
+                        _ => Err(base),
+                    };
                 }
             }
             Err(io::Error::new(io::ErrorKind::TimedOut, "missing netlink ack"))
@@ -441,21 +500,28 @@ pub mod linux {
             self.ul_applied_mbps = Some(FREE_PASS_THROUGH_MBPS);
             self.ul_last_update = Some(Instant::now());
 
-            // 2. WAN ingress -> IFB egress: tbf(1:) + fq_codel(10:)
+            // 2. WAN ingress (clsact) -> IFB egress: tbf(1:) + fq_codel(10:)
             match self.attach_ingress() {
                 Ok(idx) => Ok((Some(idx), warns)),
-                Err(e) => {
-                    warns.push(format!(
-                        "ingress IFB '{}' unavailable ({e}); install kmod-ifb for download shaping. Continuing with egress shaping only.",
-                        self.ifb_name
-                    ));
+                Err((step, e)) => {
+                    if step == "create_ifb" {
+                        warns.push(format!(
+                            "ingress IFB '{}' unavailable at {step} ({e}); install kmod-ifb for download shaping. Continuing with egress shaping only.",
+                            self.ifb_name
+                        ));
+                    } else {
+                        warns.push(format!(
+                            "ingress shaping on IFB '{}' failed at {step} ({e}). Continuing with egress shaping only.",
+                            self.ifb_name
+                        ));
+                    }
                     self.cleanup_ingress();
                     Ok((None, warns))
                 }
             }
         }
 
-        fn attach_ingress(&mut self) -> io::Result<i32> {
+        fn attach_ingress(&mut self) -> Result<i32, (&'static str, io::Error)> {
             let ifb_idx = match get_ifindex(&self.ifb_name) {
                 Ok(i) => {
                     self.ifb_created = false;
@@ -465,40 +531,40 @@ pub mod linux {
                     let seq = self.next_seq();
                     let name = self.ifb_name.clone();
                     let msg = build_new_ifb_msg(seq, &name);
-                    self.send_ack(&msg)?;
+                    self.send_ack(&msg).map_err(|e| ("create_ifb", e))?;
                     self.ifb_created = true;
-                    get_ifindex(&name)?
+                    get_ifindex(&name).map_err(|e| ("ifb_ifindex", e))?
                 }
             };
             self.ifb_ifindex = Some(ifb_idx);
 
             let seq = self.next_seq();
             let msg = build_set_link_up_msg(seq, ifb_idx);
-            self.send_ack(&msg)?;
+            self.send_ack(&msg).map_err(|e| ("set_ifb_up", e))?;
 
             let seq = self.next_seq();
             let msg = build_tbf_qdisc_msg(seq, ifb_idx, FREE_PASS_THROUGH_MBPS, false);
-            self.send_ack(&msg)?;
+            self.send_ack(&msg).map_err(|e| ("ifb_tbf", e))?;
             self.ifb_tbf_attached = true;
 
             let seq = self.next_seq();
             let msg = build_fq_codel_child_msg(seq, ifb_idx);
-            self.send_ack(&msg)?;
+            self.send_ack(&msg).map_err(|e| ("ifb_fq_codel", e))?;
             self.dl_applied_mbps = Some(FREE_PASS_THROUGH_MBPS);
             self.dl_last_update = Some(Instant::now());
 
-            // Attach ingress qdisc on WAN (tolerate EEXIST if already present).
+            // Reuse existing clsact on WAN (e.g. bridger) so we never interfere with it.
             let seq = self.next_seq();
-            let msg = build_ingress_qdisc_msg(seq, self.wan_ifindex);
+            let msg = build_clsact_qdisc_msg(seq, self.wan_ifindex);
             match self.send_ack(&msg) {
                 Ok(()) => self.ingress_attached = true,
                 Err(e) if e.raw_os_error() == Some(17) => self.ingress_attached = false, // EEXIST
-                Err(e) => return Err(e),
+                Err(e) => return Err(("wan_clsact", e)),
             }
 
             let seq = self.next_seq();
             let msg = build_mirred_redirect_filter_msg(seq, self.wan_ifindex, ifb_idx);
-            self.send_ack(&msg)?;
+            self.send_ack(&msg).map_err(|e| ("wan_mirred_filter", e))?;
             self.filter_attached = true;
 
             Ok(ifb_idx)
@@ -570,7 +636,7 @@ pub mod linux {
             }
             if self.ingress_attached {
                 let seq = self.next_seq();
-                let msg = build_del_qdisc_msg(seq, self.wan_ifindex, QDISC_HANDLE_INGRESS, TC_H_INGRESS);
+                let msg = build_del_qdisc_msg(seq, self.wan_ifindex, QDISC_HANDLE_INGRESS, TC_H_CLSACT);
                 let _ = self.send_ack(&msg);
                 self.ingress_attached = false;
             }
@@ -720,8 +786,8 @@ mod tests {
         assert_eq!(u16_ne(&f, 4), RTM_NEWTFILTER);
         assert_eq!(u32_ne(&f, 20), 3);
         assert_eq!(u32_ne(&f, 24), 1);
-        assert_eq!(u32_ne(&f, 28), TC_H_INGRESS);
-        assert_eq!(u32_ne(&f, 32), matchall_eth_all_info(1));
+        assert_eq!(u32_ne(&f, 28), TC_H_CLSACT_INGRESS);
+        assert_eq!(u32_ne(&f, 32), matchall_eth_all_info(MIRRED_FILTER_PRIO));
         assert!(f.windows(9).any(|w| w == b"matchall\0"));
         assert!(f.windows(7).any(|w| w == b"mirred\0"));
         let mut needle = [0u8; 8];
@@ -729,13 +795,14 @@ mod tests {
         needle[4..8].copy_from_slice(&9u32.to_ne_bytes());
         assert!(f.windows(8).any(|w| w == needle));
 
-        let ing = build_ingress_qdisc_msg(13, 3);
-        assert_eq!(u32_ne(&ing, 24), QDISC_HANDLE_INGRESS);
-        assert_eq!(u32_ne(&ing, 28), TC_H_INGRESS);
+        let ca = build_clsact_qdisc_msg(13, 3);
+        assert_eq!(u32_ne(&ca, 24), QDISC_HANDLE_INGRESS);
+        assert_eq!(u32_ne(&ca, 28), TC_H_CLSACT);
+        assert!(ca.windows(7).any(|w| w == b"clsact\0"));
 
         let df = build_del_ingress_filter_msg(14, 3);
         assert_eq!(u16_ne(&df, 4), RTM_DELTFILTER);
-        assert_eq!(u32_ne(&df, 28), TC_H_INGRESS);
+        assert_eq!(u32_ne(&df, 28), TC_H_CLSACT_INGRESS);
 
         let dq = build_del_qdisc_msg(15, 3, QDISC_HANDLE_TBF, TC_H_ROOT);
         assert_eq!(u16_ne(&dq, 4), RTM_DELQDISC);
