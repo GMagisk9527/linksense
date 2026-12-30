@@ -1,4 +1,4 @@
-//! Zero-config dual-signal bottleneck-capture state machine (V1.2, shadow mode only).
+//! Zero-config dual-signal bottleneck-capture state machine (V2.2, ceiling-aware AIMD).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkMode {
@@ -73,12 +73,14 @@ pub struct ShadowController {
     mode: LinkMode,
     cap_mbps: Option<f64>,
     last_cap_mbps: Option<f64>,
+    bloat_ceiling_mbps: Option<f64>,
     peak_mbps: f64,
     active_buf: [f64; 4],
     active_len: usize,
     active_idx: usize,
     smooth_mbps: f64,
     cooldown: u32,
+    clean_sat_streak: u32,
     idle_ticks: u32,
     relax_counter: u32,
     cong_delta_ms: f64,
@@ -101,20 +103,22 @@ impl Default for ShadowController {
             mode: LinkMode::Free,
             cap_mbps: None,
             last_cap_mbps: None,
+            bloat_ceiling_mbps: None,
             peak_mbps: 0.0,
             active_buf: [0.0; 4],
             active_len: 0,
             active_idx: 0,
             smooth_mbps: 0.0,
             cooldown: 0,
+            clean_sat_streak: 0,
             idle_ticks: 0,
             relax_counter: 0,
             cong_delta_ms: 15.0,
             clear_delta_ms: 8.0,
             load_floor_mbps: 2.0,
             capture_factor: 0.88,
-            cut_factor: 0.85,
-            ramp_factor: 1.03,
+            cut_factor: 0.90,
+            ramp_factor: 1.04,
             min_cap_mbps: 2.0,
             cooldown_ticks: 4,
             // Hold learned cap longer across bursty/video-segment traffic.
@@ -169,6 +173,7 @@ impl ShadowController {
         let active = inp.rate_mbps >= effective_floor;
 
         if !active {
+            self.clean_sat_streak = 0;
             self.idle_ticks = self.idle_ticks.saturating_add(1);
             if self.idle_ticks >= self.history_reset_ticks {
                 self.reset_active_window();
@@ -207,6 +212,7 @@ impl ShadowController {
         self.relax_counter = 0;
 
         if congested {
+            self.clean_sat_streak = 0;
             if local_busy {
                 return self.decision("hold_local_queue");
             }
@@ -226,12 +232,13 @@ impl ShadowController {
                     self.mode = LinkMode::Locked;
                     self.cap_mbps = Some(captured);
                     self.last_cap_mbps = Some(captured);
+                    self.bloat_ceiling_mbps = Some(basis.max(self.min_cap_mbps));
                     "capture_isp_bloat"
                 }
                 LinkMode::Locked => {
                     if !inp.has_local_qdisc {
                         // In read-only shadow mode we do not actually throttle traffic,
-                        // so repeating closed-loop 0.85x cuts collapses cap to min_cap_mbps.
+                        // so repeating closed-loop cuts collapses cap to min_cap_mbps.
                         // Smoothly track the observed bloated-rate knee instead.
                         let est = (basis * self.capture_factor).max(self.min_cap_mbps);
                         let cur = self.cap_mbps.unwrap_or(est);
@@ -241,7 +248,19 @@ impl ShadowController {
                         "shadow_track_bloat"
                     } else {
                         let cur = self.cap_mbps.unwrap_or(basis);
-                        let next = (cur.min(basis) * self.cut_factor).max(self.min_cap_mbps);
+                        let ceiling = match self.bloat_ceiling_mbps {
+                            Some(prev) if basis < prev * 0.90 => prev * 0.70 + basis * 0.30,
+                            _ => basis.max(self.min_cap_mbps),
+                        };
+                        self.bloat_ceiling_mbps = Some(ceiling);
+                        // Avoid single-tick cliff dives when a transient low-rate dip
+                        // occurs well below the current cap; converge toward 90% of
+                        // the learned ceiling (or gently step down by cut_factor).
+                        let next = if cur >= ceiling {
+                            (ceiling * self.cut_factor).max(self.min_cap_mbps)
+                        } else {
+                            (cur * self.cut_factor).max(self.min_cap_mbps)
+                        };
                         self.cap_mbps = Some(next);
                         self.last_cap_mbps = Some(next);
                         "cut_isp_bloat"
@@ -254,17 +273,38 @@ impl ShadowController {
 
         if self.mode == LinkMode::Locked && calm {
             if let Some(cap) = self.cap_mbps {
-                if inp.rate_mbps >= cap * 0.80 && self.cooldown == 0 {
-                    let next = (cap * self.ramp_factor).max(self.min_cap_mbps);
-                    self.cap_mbps = Some(next);
-                    self.last_cap_mbps = Some(next);
-                    self.cooldown = self.cooldown_ticks;
-                    return self.decision("ramp_clean_sat");
+                if inp.rate_mbps >= cap * 0.80 {
+                    self.clean_sat_streak = self.clean_sat_streak.saturating_add(1);
+                    let near_ceiling = self
+                        .bloat_ceiling_mbps
+                        .is_some_and(|ceil| cap >= ceil * 0.85 && cap <= ceil * 1.05);
+                    if let Some(ceil) = self.bloat_ceiling_mbps {
+                        if cap > ceil * 1.05 {
+                            // Cleanly pushed past the old ceiling (e.g. ISP upgrade).
+                            self.bloat_ceiling_mbps = None;
+                        }
+                    }
+                    let (req_streak, step_factor) = if near_ceiling {
+                        (16, 1.008) // slow probe near learned ISP wall (~4s per +0.8%)
+                    } else {
+                        (self.cooldown_ticks, self.ramp_factor)
+                    };
+                    if self.clean_sat_streak >= req_streak && self.cooldown == 0 {
+                        let next = (cap * step_factor).max(self.min_cap_mbps);
+                        self.cap_mbps = Some(next);
+                        self.last_cap_mbps = Some(next);
+                        self.clean_sat_streak = 0;
+                        self.cooldown = self.cooldown_ticks;
+                        return self.decision("ramp_clean_sat");
+                    }
+                } else {
+                    self.clean_sat_streak = 0;
                 }
             }
             return self.decision("locked_ok");
         }
 
+        self.clean_sat_streak = 0;
         self.decision(if self.mode == LinkMode::Free { "free_ok" } else { "locked_hold" })
     }
 
@@ -447,7 +487,8 @@ mod tests {
 
         let mut ramped = false;
         let mut last = d1;
-        for _ in 0..4 {
+        // Near learned ceiling (cap0 = 0.88 * ceiling), ramping waits 16 clean ticks (~4s).
+        for _ in 0..16 {
             last = c.step(DirectionInput {
                 rate_mbps: 42.0,
                 peer_rate_mbps: 1.0,
@@ -495,5 +536,58 @@ mod tests {
         }
         assert!(saw_relax);
         assert!(last_idle.last_cap_mbps.is_some());
+    }
+
+    #[test]
+    fn active_mode_flattens_ceiling_sawtooth_and_avoids_low_dip_cliff() {
+        let mut c = ShadowController::with_min_cap(5.0);
+        // Capture initial ISP bloat at 103.6M -> ceiling=103.6, cap=~91.2.
+        let cap0 = c
+            .step(DirectionInput {
+                rate_mbps: 103.6,
+                peer_rate_mbps: 2.5,
+                delay_delta_ms: Some(32.0),
+                has_local_qdisc: true,
+                local_backlog_bytes: 0,
+                local_drops_delta: 0,
+            })
+            .cap_mbps
+            .unwrap();
+        assert!((cap0 - 103.6 * 0.88).abs() < 1e-6);
+
+        // 40 clean saturated ticks (~10s) near ceiling must ramp gently (not past 103.6M!).
+        let mut last = c.decision("init");
+        for _ in 0..40 {
+            last = c.step(DirectionInput {
+                rate_mbps: 91.0,
+                peer_rate_mbps: 2.5,
+                delay_delta_ms: Some(1.0),
+                has_local_qdisc: true,
+                local_backlog_bytes: 0,
+                local_drops_delta: 0,
+            });
+        }
+        let ramped = last.cap_mbps.unwrap();
+        assert!(
+            ramped > cap0 && ramped < 96.0,
+            "expected gentle probe near ceiling (91..96), got {ramped}"
+        );
+
+        // Single low-rate dip bloat tick (52.7M) must not cliff-dive cap to 44.8M.
+        let after_dip = c
+            .step(DirectionInput {
+                rate_mbps: 52.7,
+                peer_rate_mbps: 1.5,
+                delay_delta_ms: Some(29.0),
+                has_local_qdisc: true,
+                local_backlog_bytes: 0,
+                local_drops_delta: 0,
+            })
+            .cap_mbps
+            .unwrap();
+        assert!(
+            after_dip > 75.0,
+            "single low-rate dip caused cliff cut to {after_dip}"
+        );
     }
 }
