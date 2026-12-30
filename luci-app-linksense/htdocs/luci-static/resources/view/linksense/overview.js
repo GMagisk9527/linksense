@@ -81,7 +81,8 @@ function renderStatusContent(running, st) {
 			' · cap=' + fmtNum(st.ul && st.ul.cap_mbps, ' Mbps', 2) +
 			' · smooth=' + fmtNum(st.ul && st.ul.smooth_mbps, ' Mbps', 2) +
 			' · peak=' + fmtNum(st.ul && st.ul.peak_mbps, ' Mbps', 2) +
-			' · [' + (st.ul ? st.ul.reason : '-') + ']']
+			' · [' + (st.ul ? st.ul.reason : '-') + ']'],
+		[_('Logging'), 'level=' + ((st.log && st.log.level) || '-') + ' · file=' + ((st.log && st.log.file) || '-')]
 	];
 
 	const table = E('table', { 'class': 'table' },
@@ -96,7 +97,21 @@ function renderStatusContent(running, st) {
 	return E('div', {}, alerts.concat([table]));
 }
 
-function readStatus(statusPath) {
+function renderLogTail(text, logPath) {
+	if (logPath !== '/tmp/linksense.log') {
+		return E('pre', { 'style': 'max-height:220px;overflow:auto;font-size:12px;margin:6px 0;' },
+			_('Custom log path configured (%s). View it via SSH; built-in preview reads /tmp/linksense.log.').format(logPath));
+	}
+	if (!text || !text.trim()) {
+		return E('pre', { 'style': 'max-height:220px;overflow:auto;font-size:12px;margin:6px 0;color:#666;' },
+			_('No log entries yet.'));
+	}
+	const lines = text.trimEnd().split('\n');
+	const tail = lines.slice(Math.max(0, lines.length - 30)).join('\n');
+	return E('pre', { 'style': 'max-height:240px;overflow:auto;font-size:12px;margin:6px 0;white-space:pre-wrap;' }, tail);
+}
+
+function readAll(statusPath, logPath) {
 	return Promise.all([
 		callServiceList('linksense').then(function(res) {
 			const inst = res && res.linksense && res.linksense.instances;
@@ -106,27 +121,36 @@ function readStatus(statusPath) {
 		fs.read_direct(statusPath).then(function(raw) {
 			if (!raw) return null;
 			return JSON.parse(raw);
-		}).catch(function() { return null; })
+		}).catch(function() { return null; }),
+		logPath === '/tmp/linksense.log'
+			? fs.read_direct('/tmp/linksense.log').catch(function() { return ''; })
+			: Promise.resolve('')
 	]);
 }
 
 return view.extend({
 	load: function() {
 		return uci.load('linksense').then(function() {
-			const path = uci.get('linksense', 'main', 'status_file') || '/var/run/linksense/status.json';
-			return readStatus(path);
+			const statusPath = uci.get('linksense', 'main', 'status_file') || '/var/run/linksense/status.json';
+			const logPath = uci.get('linksense', 'main', 'log_file') || '/tmp/linksense.log';
+			return readAll(statusPath, logPath);
 		});
 	},
 
 	render: function(initialData) {
 		const statusPath = uci.get('linksense', 'main', 'status_file') || '/var/run/linksense/status.json';
+		const logPath = uci.get('linksense', 'main', 'log_file') || '/tmp/linksense.log';
 		const statusBox = E('div', { 'id': 'linksense-status' }, [
 			renderStatusContent(initialData[0], initialData[1])
 		]);
+		const logBox = E('div', { 'id': 'linksense-logs' }, [
+			renderLogTail(initialData[2], logPath)
+		]);
 
 		poll.add(function() {
-			return readStatus(statusPath).then(function(res) {
+			return readAll(statusPath, logPath).then(function(res) {
 				statusBox.replaceChildren(renderStatusContent(res[0], res[1]));
+				logBox.replaceChildren(renderLogTail(res[2], logPath));
 			});
 		}, 2);
 
@@ -139,6 +163,13 @@ return view.extend({
 		stOpt.rawhtml = true;
 		stOpt.cfgvalue = function() { return ''; };
 		stOpt.render = function() { return statusBox; };
+
+		const logSection = m.section(form.NamedSection, 'main', 'linksense', _('Recent Logs (last 30 lines)'));
+		logSection.anonymous = true;
+		const lgOpt = logSection.option(form.DummyValue, '_logs');
+		lgOpt.rawhtml = true;
+		lgOpt.cfgvalue = function() { return ''; };
+		lgOpt.render = function() { return logBox; };
 
 		const s = m.section(form.NamedSection, 'main', 'linksense', _('Settings'));
 		s.anonymous = true;
@@ -166,6 +197,21 @@ return view.extend({
 		o.default = '120';
 
 		s.option(form.Flag, 'no_probe', _('Disable ICMP probing')).default = '0';
+
+		o = s.option(form.ListValue, 'log_level', _('Log level'));
+		o.value('error', 'error');
+		o.value('warn', 'warn');
+		o.value('info', 'info');
+		o.value('debug', 'debug');
+		o.default = 'info';
+
+		o = s.option(form.Value, 'log_file', _('Rotating log file'));
+		o.default = '/tmp/linksense.log';
+		o.rmempty = true;
+
+		o = s.option(form.Value, 'log_max_kb', _('Max log size (KiB)'));
+		o.datatype = 'range(16,4096)';
+		o.default = '128';
 
 		o = s.option(form.Value, 'status_file', _('Status JSON path'));
 		o.default = '/var/run/linksense/status.json';

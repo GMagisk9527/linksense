@@ -65,7 +65,7 @@ Output: `target/aarch64-unknown-linux-musl/release/linksense`
 Download the matching `.apk` (`aarch64_cortex-a53` or `x86_64`) from [GitHub Releases](https://github.com/GMagisk9527/linksense/releases) once a `v*` tag is published:
 
 ```sh
-apk add --allow-untrusted linksense-0.1.1-aarch64_cortex-a53.apk luci-app-linksense-0.1.1-all.apk
+apk add --allow-untrusted linksense-0.1.2-aarch64_cortex-a53.apk luci-app-linksense-0.1.2-all.apk
 ```
 
 The service is disabled by default (`enabled '0'`). Enable it from **Services → LinkSense** in LuCI or via UCI:
@@ -101,6 +101,9 @@ ssh root@<router-ip> 'chmod +x /tmp/linksense && /tmp/linksense --iface wan --du
 | `--csv` | Print CSV rows to stdout | off |
 | `--csv-file <PATH>` | Write CSV rows to `PATH` | none |
 | `--status-file <PATH>` | Atomically write live JSON status (~1 Hz) to `PATH` | none |
+| `--log-file <PATH>` | Write rotating structured log to `PATH` (`.1` backup) | none |
+| `--log-level <LEVEL>` | Log level: `error`, `warn`, `info`, `debug` | `info` |
+| `--log-max-kb <KB>` | Rotate log file when exceeding `KB` | `128` |
 | `--no-probe` | Disable ICMP probing | off |
 
 ## Experiment logs

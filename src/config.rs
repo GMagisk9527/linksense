@@ -1,6 +1,8 @@
 use std::env;
 use std::net::Ipv4Addr;
 
+use crate::logger::LogLevel;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub iface: String,
@@ -13,6 +15,9 @@ pub struct Config {
     pub csv: bool,
     pub csv_file: Option<String>,
     pub status_file: Option<String>,
+    pub log_file: Option<String>,
+    pub log_level: LogLevel,
+    pub log_max_kb: u64,
     pub no_probe: bool,
     pub offload_check_every: u64,
 }
@@ -34,6 +39,9 @@ impl Default for Config {
             csv: false,
             csv_file: None,
             status_file: None,
+            log_file: None,
+            log_level: LogLevel::Info,
+            log_max_kb: 128,
             no_probe: false,
             offload_check_every: 40,
         }
@@ -59,6 +67,9 @@ OPTIONS:
   --csv                   Output CSV rows to stdout
   --csv-file <PATH>       Also write CSV rows to PATH
   --status-file <PATH>    Atomically write live JSON status to PATH (~1 Hz)
+  --log-file <PATH>       Write rotating structured log to PATH (e.g. /tmp/linksense.log)
+  --log-level <LEVEL>     Log level: error|warn|info|debug (default: info)
+  --log-max-kb <KB>       Max size per log file before rotating to .1 (default: 128)
   --no-probe              Skip ICMP probing (stats + qdisc + offload checks only)
   -h, --help              Show this help message
 ",
@@ -127,6 +138,23 @@ pub fn parse_args() -> Result<Config, String> {
             }
             "--status-file" => {
                 cfg.status_file = Some(args.next().ok_or("missing value for --status-file")?);
+            }
+            "--log-file" => {
+                cfg.log_file = Some(args.next().ok_or("missing value for --log-file")?);
+            }
+            "--log-level" => {
+                let raw = args.next().ok_or("missing value for --log-level")?;
+                cfg.log_level = LogLevel::parse(&raw)?;
+            }
+            "--log-max-kb" => {
+                let raw = args.next().ok_or("missing value for --log-max-kb")?;
+                let v: u64 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --log-max-kb: {raw}"))?;
+                if v < 16 {
+                    return Err("--log-max-kb must be >= 16".to_string());
+                }
+                cfg.log_max_kb = v;
             }
             "--once" => cfg.once = true,
             "--csv" => cfg.csv = true,

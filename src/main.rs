@@ -1,5 +1,6 @@
 mod config;
 mod controller;
+mod logger;
 mod netlink;
 mod offload;
 mod probe;
@@ -9,11 +10,13 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use config::parse_args;
-use controller::{DirectionDecision, DirectionInput, ShadowController};
+use controller::{DirectionDecision, DirectionInput, LinkMode, ShadowController};
+use logger::{LogLevel, Logger};
 use netlink::linux::{get_ifindex, NetlinkQdiscClient};
 use netlink::QdiscSnapshot;
 use offload::{detect_offload, BypassDetector, BypassStatus, OffloadConfig};
@@ -22,6 +25,38 @@ use probe::ProbeSample;
 use stats::{read_iface_counters, read_rss_kb, NetRates};
 
 const CSV_HEADER: &str = "ts_ms,rx_mbps,tx_mbps,rtt_ms,rtt_delta_ms,dl_owd_delta_ms,ul_owd_delta_ms,owd_ok,wan_qdisc,wan_qlen,wan_backlog,wan_drops_d,ifb_qdisc,ifb_backlog,bypass_tx,bypass_rx,dl_mode,dl_cap_mbps,dl_smooth_mbps,dl_reason,ul_mode,ul_cap_mbps,ul_smooth_mbps,ul_reason,rss_kb";
+
+static STOP_FLAG: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+mod signals {
+    use super::STOP_FLAG;
+    use std::os::raw::c_int;
+    use std::sync::atomic::Ordering;
+
+    const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
+
+    extern "C" fn handle_signal(_sig: c_int) {
+        STOP_FLAG.store(true, Ordering::Relaxed);
+    }
+
+    extern "C" {
+        fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+    }
+
+    pub fn install() {
+        unsafe {
+            let _ = signal(SIGINT, handle_signal);
+            let _ = signal(SIGTERM, handle_signal);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod signals {
+    pub fn install() {}
+}
 
 fn fmt_opt(v: Option<f64>) -> String {
     match v {
@@ -79,10 +114,16 @@ struct StatusPayload<'a> {
     bypass_rx: BypassStatus,
     dl: &'a DirectionDecision,
     ul: &'a DirectionDecision,
+    log_file: Option<&'a str>,
+    log_level: &'a str,
 }
 
 fn format_status_json(p: &StatusPayload<'_>) -> String {
     let ifb_json = match p.ifb {
+        Some(s) => format!("\"{}\"", json_escape(s)),
+        None => "null".to_string(),
+    };
+    let log_file_json = match p.log_file {
         Some(s) => format!("\"{}\"", json_escape(s)),
         None => "null".to_string(),
     };
@@ -98,6 +139,7 @@ fn format_status_json(p: &StatusPayload<'_>) -> String {
     format!(
         concat!(
             "{{\"version\":\"{}\",\"ts_ms\":{},\"uptime_secs\":{},\"iface\":\"{}\",\"ifb\":{},\"rss_kb\":{},",
+            "\"log\":{{\"level\":\"{}\",\"file\":{}}},",
             "\"offload\":{{\"sfo\":{},\"hfo\":{},\"nft_hw_offload\":{},\"bridger\":{}}},",
             "\"wan_qdisc\":{{\"present\":{},\"kind\":\"{}\",\"shaping_capable\":{},\"qlen\":{},\"backlog\":{},\"drops_delta\":{}}},",
             "\"ifb_qdisc\":{{\"present\":{},\"kind\":\"{}\",\"shaping_capable\":{},\"qlen\":{},\"backlog\":{},\"drops_delta\":{}}},",
@@ -113,6 +155,8 @@ fn format_status_json(p: &StatusPayload<'_>) -> String {
         json_escape(p.iface),
         ifb_json,
         p.rss_kb,
+        json_escape(p.log_level),
+        log_file_json,
         p.offload.sfo_enabled,
         p.offload.hfo_enabled,
         p.offload.nft_flowtable_hw_offload,
@@ -171,7 +215,22 @@ fn write_status_atomic(path: &str, json: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn should_log_transition(dec: &DirectionDecision, prev_mode: LinkMode) -> Option<LogLevel> {
+    if dec.mode != prev_mode {
+        return Some(LogLevel::Info);
+    }
+    match dec.reason {
+        "capture_isp_bloat" | "cut_isp_bloat" | "hold_local_queue" | "relax_to_free" => {
+            Some(LogLevel::Info)
+        }
+        "ramp_clean_sat" | "relax_idle" => Some(LogLevel::Debug),
+        _ => None,
+    }
+}
+
 fn main() {
+    signals::install();
+
     let cfg = match parse_args() {
         Ok(c) => c,
         Err(e) => {
@@ -181,18 +240,26 @@ fn main() {
         }
     };
 
+    let mut log = match Logger::new(cfg.log_level, cfg.log_file.clone(), cfg.log_max_kb) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("warn: failed to open log file ({e}); logging to stderr only");
+            Logger::new(cfg.log_level, None, cfg.log_max_kb).unwrap()
+        }
+    };
+
     let mut offload_state = detect_offload();
     let wan_ifindex = match get_ifindex(&cfg.iface) {
         Ok(i) => i,
         Err(e) => {
-            eprintln!("error: cannot resolve interface '{}': {e}", cfg.iface);
+            log.error("main", &format!("cannot resolve interface '{}': {e}", cfg.iface));
             std::process::exit(1);
         }
     };
     let ifb_ifindex = cfg.ifb.as_deref().and_then(|name| match get_ifindex(name) {
         Ok(i) => Some(i),
         Err(e) => {
-            eprintln!("warn: IFB interface '{name}' not found ({e}); continuing without IFB");
+            log.warn("main", &format!("IFB interface '{name}' not found ({e}); continuing without IFB"));
             None
         }
     });
@@ -200,18 +267,19 @@ fn main() {
     let mut nl = match NetlinkQdiscClient::open() {
         Ok(c) => Some(c),
         Err(e) => {
-            eprintln!("warn: netlink qdisc reader unavailable ({e}); continuing without qdisc stats");
+            log.warn("netlink", &format!("qdisc reader unavailable ({e}); continuing without qdisc stats"));
             None
         }
     };
 
     let mut prober = if cfg.no_probe {
+        log.info("probe", "ICMP probing disabled via --no-probe");
         None
     } else {
         match IcmpProber::open(&cfg.targets, cfg.probe_timeout_ms) {
             Ok(p) => Some(p),
             Err(e) => {
-                eprintln!("warn: ICMP prober unavailable ({e}); run as root on Linux for OWD/RTT");
+                log.warn("probe", &format!("ICMP prober unavailable ({e}); run as root on Linux for OWD/RTT"));
                 None
             }
         }
@@ -220,7 +288,7 @@ fn main() {
     let mut prev_wan = match read_iface_counters(&cfg.iface) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("error: cannot read /sys/class/net/{}/statistics: {e}", cfg.iface);
+            log.error("stats", &format!("cannot read /sys/class/net/{}/statistics: {e}", cfg.iface));
             std::process::exit(1);
         }
     };
@@ -234,42 +302,54 @@ fn main() {
     };
 
     let mut csv_writer = match cfg.csv_file.as_deref() {
-        Some(path) => {
-            let f = File::create(path).unwrap_or_else(|e| {
-                eprintln!("error: cannot create {path}: {e}");
+        Some(path) => match File::create(path) {
+            Ok(f) => {
+                let mut w = BufWriter::new(f);
+                let _ = writeln!(w, "{CSV_HEADER}");
+                Some(w)
+            }
+            Err(e) => {
+                log.error("csv", &format!("cannot create {path}: {e}"));
                 std::process::exit(1);
-            });
-            let mut w = BufWriter::new(f);
-            let _ = writeln!(w, "{CSV_HEADER}");
-            Some(w)
-        }
+            }
+        },
         None => None,
     };
 
-    if cfg.csv {
-        println!("{CSV_HEADER}");
-    } else {
-        println!(
-            "linksense {} (shadow/read-only) iface={} ifindex={} ifb={} targets={:?} interval={}ms",
+    log.info(
+        "main",
+        &format!(
+            "linksense {} (shadow/read-only) starting iface={} ifindex={} ifb={} interval={}ms timeout={}ms log_level={} log_file={} log_max_kb={} status_file={}",
             env!("CARGO_PKG_VERSION"),
             cfg.iface,
             wan_ifindex,
             cfg.ifb.as_deref().unwrap_or("-"),
-            cfg.targets,
-            cfg.interval_ms
-        );
-        println!(
-            "offload: {} | wan_qdisc={} shaping_capable={} | rss={}KiB",
+            cfg.interval_ms,
+            cfg.probe_timeout_ms,
+            cfg.log_level.config_name(),
+            cfg.log_file.as_deref().unwrap_or("-"),
+            cfg.log_max_kb,
+            cfg.status_file.as_deref().unwrap_or("-"),
+        ),
+    );
+    log.info(
+        "offload",
+        &format!(
+            "{} wan_qdisc={} shaping_capable={} rss={}KiB",
             offload_state.summary(),
             if prev_wan_q.present { &prev_wan_q.root_kind } else { "none" },
             prev_wan_q.is_shaping_capable(),
             read_rss_kb().unwrap_or(0)
-        );
-        if offload_state.hfo_enabled || offload_state.nft_flowtable_hw_offload {
-            eprintln!("WARN: hardware flow offloading detected — traffic will bypass tc/eBPF!");
-        } else if offload_state.sfo_enabled {
-            println!("note: software flow offloading (SFO) is ON — compatible with tc clsact on WAN.");
-        }
+        ),
+    );
+    if offload_state.hfo_enabled || offload_state.nft_flowtable_hw_offload {
+        log.warn("offload", "hardware flow offloading detected; traffic will bypass tc/eBPF");
+    } else if offload_state.sfo_enabled {
+        log.info("offload", "SFO is enabled; compatible with tc clsact on WAN");
+    }
+
+    if cfg.csv {
+        println!("{CSV_HEADER}");
     }
 
     let mut dl_ctrl = ShadowController::default();
@@ -281,17 +361,56 @@ fn main() {
     let started = Instant::now();
     let mut last_tick = Instant::now();
     let mut last_status_write: Option<Instant> = None;
-    let mut last_modes = (controller::LinkMode::Free, controller::LinkMode::Free);
+    let mut last_modes = (LinkMode::Free, LinkMode::Free);
     let mut last_bypass = (BypassStatus::NoShaper, BypassStatus::NoShaper);
+    let mut last_offload = offload_state.clone();
     let mut tick: u64 = 0;
+    let mut silent_probe_streak: u32 = 0;
+    let mut last_err_log: Option<Instant> = None;
+    let mut peak_rss_kb: u64 = read_rss_kb().unwrap_or(0);
+    let mut max_rx_mbps: f64 = 0.0;
+    let mut max_tx_mbps: f64 = 0.0;
+    let exit_reason;
 
     loop {
+        if STOP_FLAG.load(Ordering::Relaxed) {
+            exit_reason = "signal";
+            break;
+        }
         let loop_start = Instant::now();
 
-        let sample = prober.as_mut().map(|p| p.probe_once()).unwrap_or_default();
+        let (sample, probe_events) = match prober.as_mut() {
+            Some(p) => p.probe_once(),
+            None => (ProbeSample::default(), Vec::new()),
+        };
+        for (ip, lvl, msg) in probe_events {
+            if lvl == "warn" {
+                log.warn("probe", &format!("reflector={ip} {msg}"));
+            } else {
+                log.info("probe", &format!("reflector={ip} {msg}"));
+            }
+        }
+        if prober.is_some() {
+            if sample.rtt_replies == 0 {
+                silent_probe_streak = silent_probe_streak.saturating_add(1);
+                if silent_probe_streak == 12 {
+                    log.warn("probe", "all ICMP reflectors silent for 12 consecutive ticks");
+                }
+            } else {
+                if silent_probe_streak >= 12 {
+                    log.info("probe", &format!("reflectors recovered after {silent_probe_streak} silent ticks"));
+                }
+                silent_probe_streak = 0;
+            }
+        }
+
         let remaining = interval.saturating_sub(loop_start.elapsed());
         if !remaining.is_zero() {
             thread::sleep(remaining);
+        }
+        if STOP_FLAG.load(Ordering::Relaxed) {
+            exit_reason = "signal";
+            break;
         }
 
         let now = Instant::now();
@@ -302,24 +421,42 @@ fn main() {
         let curr_wan = match read_iface_counters(&cfg.iface) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("warn: failed reading iface stats: {e}");
+                if last_err_log.map(|t| now.duration_since(t) >= Duration::from_secs(10)).unwrap_or(true) {
+                    log.warn("stats", &format!("failed reading iface '{}' counters: {e}", cfg.iface));
+                    last_err_log = Some(now);
+                }
                 continue;
             }
         };
         let rates = curr_wan.delta_rates(prev_wan, dt);
         prev_wan = curr_wan;
+        if rates.rx_mbps > max_rx_mbps {
+            max_rx_mbps = rates.rx_mbps;
+        }
+        if rates.tx_mbps > max_tx_mbps {
+            max_tx_mbps = rates.tx_mbps;
+        }
 
-        let curr_wan_q = nl
-            .as_mut()
-            .and_then(|c| c.query_qdisc(wan_ifindex).ok())
-            .unwrap_or_default();
+        let curr_wan_q = match nl.as_mut() {
+            Some(c) => match c.query_qdisc(wan_ifindex) {
+                Ok(q) => q,
+                Err(e) => {
+                    if last_err_log.map(|t| now.duration_since(t) >= Duration::from_secs(10)).unwrap_or(true) {
+                        log.warn("netlink", &format!("query_qdisc({}) failed: {e}", cfg.iface));
+                        last_err_log = Some(now);
+                    }
+                    QdiscSnapshot::default()
+                }
+            },
+            None => QdiscSnapshot::default(),
+        };
         let wan_q_bytes_d = curr_wan_q.bytes.saturating_sub(prev_wan_q.bytes);
         let wan_q_drops_d = curr_wan_q.drops.saturating_sub(prev_wan_q.drops);
         prev_wan_q = curr_wan_q.clone();
 
         let curr_ifb_q = match (nl.as_mut(), ifb_ifindex) {
             (Some(c), Some(idx)) => c.query_qdisc(idx).ok().unwrap_or_default(),
-            _ => Default::default(),
+            _ => QdiscSnapshot::default(),
         };
         let ifb_q_bytes_d = curr_ifb_q.bytes.saturating_sub(prev_ifb_q.bytes);
         let ifb_q_drops_d = curr_ifb_q.drops.saturating_sub(prev_ifb_q.drops);
@@ -340,6 +477,30 @@ fn main() {
             ifb_q_bytes_d,
             rates.rx_mbps,
         );
+        if b_tx != last_bypass.0 && (b_tx == BypassStatus::Suspected || last_bypass.0 == BypassStatus::Suspected) {
+            log.warn(
+                "offload",
+                &format!(
+                    "bypass tx {} -> {} (wan_d={}B qdisc_d={}B)",
+                    last_bypass.0.as_str(),
+                    b_tx.as_str(),
+                    rates.tx_bytes_delta,
+                    wan_q_bytes_d
+                ),
+            );
+        }
+        if b_rx != last_bypass.1 && (b_rx == BypassStatus::Suspected || last_bypass.1 == BypassStatus::Suspected) {
+            log.warn(
+                "offload",
+                &format!(
+                    "bypass rx {} -> {} (wan_d={}B ifb_qdisc_d={}B)",
+                    last_bypass.1.as_str(),
+                    b_rx.as_str(),
+                    rates.rx_bytes_delta,
+                    ifb_q_bytes_d
+                ),
+            );
+        }
 
         let dl_dec = dl_ctrl.step(DirectionInput {
             rate_mbps: rates.rx_mbps,
@@ -356,15 +517,80 @@ fn main() {
             local_drops_delta: wan_q_drops_d,
         });
 
+        if let Some(lvl) = should_log_transition(&dl_dec, last_modes.0) {
+            log.log(
+                lvl,
+                "ctrl",
+                &format!(
+                    "DL {} -> {} cap={} smooth={:.2}M inst={:.2}M dDL={} reason={}",
+                    last_modes.0.as_str(),
+                    dl_dec.mode.as_str(),
+                    fmt_opt(dl_dec.cap_mbps),
+                    dl_dec.smooth_mbps,
+                    rates.rx_mbps,
+                    fmt_opt(dl_delay),
+                    dl_dec.reason
+                ),
+            );
+        }
+        if let Some(lvl) = should_log_transition(&ul_dec, last_modes.1) {
+            log.log(
+                lvl,
+                "ctrl",
+                &format!(
+                    "UL {} -> {} cap={} smooth={:.2}M inst={:.2}M dUL={} reason={}",
+                    last_modes.1.as_str(),
+                    ul_dec.mode.as_str(),
+                    fmt_opt(ul_dec.cap_mbps),
+                    ul_dec.smooth_mbps,
+                    rates.tx_mbps,
+                    fmt_opt(ul_delay),
+                    ul_dec.reason
+                ),
+            );
+        }
+
         if tick % cfg.offload_check_every == 0 {
             offload_state = detect_offload();
+            if offload_state != last_offload {
+                log.info("offload", &format!("config changed: {}", offload_state.summary()));
+                last_offload = offload_state.clone();
+            }
             if offload_state.hfo_enabled || offload_state.nft_flowtable_hw_offload {
-                eprintln!("WARN: hardware flow offloading active ({})", offload_state.summary());
+                log.warn("offload", &format!("hardware flow offloading active: {}", offload_state.summary()));
             }
         }
 
         let rss = read_rss_kb().unwrap_or(0);
+        if rss > peak_rss_kb {
+            peak_rss_kb = rss;
+        }
         let ts_ms = now_epoch_ms();
+
+        log.debug(
+            "tick",
+            &format!(
+                "rx={:.2}M tx={:.2}M rtt={} dDL={} dUL={} owd={}/{} q={}(bl={} drp={}) DL={}/{}[{}] UL={}/{}[{}] rss={}K",
+                rates.rx_mbps,
+                rates.tx_mbps,
+                fmt_opt(sample.rtt_ms),
+                fmt_opt(sample.dl_owd_delta_ms),
+                fmt_opt(sample.ul_owd_delta_ms),
+                sample.owd_replies,
+                sample.rtt_replies,
+                if curr_wan_q.present { &curr_wan_q.root_kind } else { "none" },
+                curr_wan_q.backlog,
+                wan_q_drops_d,
+                dl_dec.mode.as_str(),
+                fmt_opt(dl_dec.cap_mbps),
+                dl_dec.reason,
+                ul_dec.mode.as_str(),
+                fmt_opt(ul_dec.cap_mbps),
+                ul_dec.reason,
+                rss
+            ),
+        );
+
         let csv_line = format!(
             "{},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.2},{},{},{},{:.2},{},{}",
             ts_ms,
@@ -424,9 +650,14 @@ fn main() {
                     bypass_rx: b_rx,
                     dl: &dl_dec,
                     ul: &ul_dec,
+                    log_file: cfg.log_file.as_deref(),
+                    log_level: cfg.log_level.config_name(),
                 });
                 if let Err(e) = write_status_atomic(status_path, &json) {
-                    eprintln!("warn: failed writing status file {status_path}: {e}");
+                    if last_err_log.map(|t| now.duration_since(t) >= Duration::from_secs(10)).unwrap_or(true) {
+                        log.warn("status", &format!("failed writing {status_path}: {e}"));
+                        last_err_log = Some(now);
+                    }
                 }
                 last_status_write = Some(now);
             }
@@ -435,8 +666,12 @@ fn main() {
         last_bypass = (b_tx, b_rx);
 
         if let Some(w) = csv_writer.as_mut() {
-            let _ = writeln!(w, "{csv_line}");
-            if tick % 4 == 0 {
+            if let Err(e) = writeln!(w, "{csv_line}") {
+                if last_err_log.map(|t| now.duration_since(t) >= Duration::from_secs(10)).unwrap_or(true) {
+                    log.warn("csv", &format!("write failed: {e}"));
+                    last_err_log = Some(now);
+                }
+            } else if tick % 4 == 0 {
                 let _ = w.flush();
             }
         }
@@ -471,10 +706,12 @@ fn main() {
         }
 
         if cfg.once {
+            exit_reason = "once";
             break;
         }
         if let Some(dur) = cfg.duration_secs {
             if started.elapsed().as_secs() >= dur {
+                exit_reason = "duration";
                 break;
             }
         }
@@ -483,6 +720,18 @@ fn main() {
     if let Some(mut w) = csv_writer {
         let _ = w.flush();
     }
+    log.info(
+        "main",
+        &format!(
+            "shutting down reason={} ticks={} elapsed={}s peak_rx={:.2}M peak_tx={:.2}M peak_rss={}KiB",
+            exit_reason,
+            tick,
+            started.elapsed().as_secs(),
+            max_rx_mbps,
+            max_tx_mbps,
+            peak_rss_kb
+        ),
+    );
 }
 
 #[cfg(test)]
@@ -527,7 +776,7 @@ mod tests {
         };
         let targets = [(Ipv4Addr::new(223, 5, 5, 5), "ts")];
         let dl = DirectionDecision {
-            mode: controller::LinkMode::Locked,
+            mode: LinkMode::Locked,
             cap_mbps: Some(69.8),
             smooth_mbps: 79.3,
             peak_mbps: 103.6,
@@ -535,7 +784,7 @@ mod tests {
             reason: "capture_isp_bloat",
         };
         let ul = DirectionDecision {
-            mode: controller::LinkMode::Free,
+            mode: LinkMode::Free,
             cap_mbps: None,
             smooth_mbps: 0.0,
             peak_mbps: 3.0,
@@ -561,9 +810,12 @@ mod tests {
             bypass_rx: BypassStatus::NoShaper,
             dl: &dl,
             ul: &ul,
+            log_file: Some("/tmp/linksense.log"),
+            log_level: "info",
         });
         assert!(json.contains("\"iface\":\"wan\\\"0\""));
         assert!(json.contains("\"ifb\":null"));
+        assert!(json.contains("\"log\":{\"level\":\"info\",\"file\":\"/tmp/linksense.log\"}"));
         assert!(json.contains("\"ul_owd_delta_ms\":null"));
         assert!(json.contains("\"cap_mbps\":69.80"));
         assert!(json.contains("{\"ip\":\"223.5.5.5\",\"mode\":\"ts\"}"));

@@ -239,7 +239,7 @@ pub mod platform {
                 .collect()
         }
 
-        pub fn probe_once(&mut self) -> ProbeSample {
+        pub fn probe_once(&mut self) -> (ProbeSample, Vec<(Ipv4Addr, &'static str, String)>) {
             let mut sent_info = Vec::with_capacity(self.targets.len());
             let start = Instant::now();
             let orig_utc = utc_ms_since_midnight();
@@ -287,6 +287,7 @@ pub mod platform {
             let mut dl_deltas = Vec::new();
             let mut rtts = Vec::new();
             let mut rtt_deltas = Vec::new();
+            let mut events = Vec::new();
 
             while start.elapsed() < self.timeout && sent_info.iter().any(|x| !x.4) {
                 let mut src = SockAddrIn {
@@ -341,7 +342,7 @@ pub mod platform {
                         let ul_raw = ts_diff_ms(rx, orig);
                         let dl_raw = ts_diff_ms(recv_utc, tx);
                         if t.supports_ts != Some(true) {
-                            eprintln!("info: reflector {} confirmed ICMP Timestamp (OWD)", t.ip);
+                            events.push((t.ip, "info", "confirmed ICMP Timestamp (OWD)".to_string()));
                         }
                         t.supports_ts = Some(true);
                         t.ts_misses = 0;
@@ -367,7 +368,7 @@ pub mod platform {
                     if t.supports_ts != Some(true) {
                         t.ts_misses = t.ts_misses.saturating_add(1);
                         if t.ts_misses >= 3 {
-                            eprintln!("info: reflector {} ignored ICMP Timestamp; falling back to Echo RTT", t.ip);
+                            events.push((t.ip, "warn", "ignored ICMP Timestamp (3 misses); falling back to Echo RTT".to_string()));
                             t.supports_ts = Some(false);
                         }
                     }
@@ -375,14 +376,17 @@ pub mod platform {
             }
 
             let min_opt = |v: &[f64]| v.iter().copied().fold(None, |acc: Option<f64>, x| Some(acc.map_or(x, |m| m.min(x))));
-            ProbeSample {
-                ul_owd_delta_ms: min_opt(&ul_deltas),
-                dl_owd_delta_ms: min_opt(&dl_deltas),
-                rtt_ms: min_opt(&rtts),
-                rtt_delta_ms: min_opt(&rtt_deltas),
-                owd_replies: ul_deltas.len(),
-                rtt_replies: rtts.len(),
-            }
+            (
+                ProbeSample {
+                    ul_owd_delta_ms: min_opt(&ul_deltas),
+                    dl_owd_delta_ms: min_opt(&dl_deltas),
+                    rtt_ms: min_opt(&rtts),
+                    rtt_delta_ms: min_opt(&rtt_deltas),
+                    owd_replies: ul_deltas.len(),
+                    rtt_replies: rtts.len(),
+                },
+                events,
+            )
         }
     }
 
@@ -414,8 +418,8 @@ pub mod platform {
             Vec::new()
         }
 
-        pub fn probe_once(&mut self) -> ProbeSample {
-            ProbeSample::default()
+        pub fn probe_once(&mut self) -> (ProbeSample, Vec<(Ipv4Addr, &'static str, String)>) {
+            (ProbeSample::default(), Vec::new())
         }
     }
 }

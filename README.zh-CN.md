@@ -52,7 +52,7 @@ flowchart LR
 发布 `v*` tag 后，可在 [GitHub Releases](https://github.com/GMagisk9527/linksense/releases) 下载对应架构的 `.apk`（`aarch64_cortex-a53` 或 `x86_64`）：
 
 ```sh
-apk add --allow-untrusted linksense-0.1.1-aarch64_cortex-a53.apk luci-app-linksense-0.1.1-all.apk
+apk add --allow-untrusted linksense-0.1.2-aarch64_cortex-a53.apk luci-app-linksense-0.1.2-all.apk
 ```
 
 安装后默认关闭（`enabled '0'`），可在 LuCI 后台 **「服务 → LinkSense」** 或通过 UCI 启用：
@@ -101,6 +101,9 @@ ssh root@<路由器IP> 'chmod +x /tmp/linksense && /tmp/linksense --iface wan --
 | `--csv` | 向标准输出打印 CSV 行 | 关闭 |
 | `--csv-file <PATH>` | 同时将 CSV 写入指定文件 | 无 |
 | `--status-file <PATH>` | 原子写入实时状态 JSON（约 `1 Hz`） | 无 |
+| `--log-file <PATH>` | 写入自动轮转的结构化日志（保留 `.1` 备份） | 无 |
+| `--log-level <LEVEL>` | 日志级别：`error` / `warn` / `info` / `debug` | `info` |
+| `--log-max-kb <KB>` | 单份日志文件达到 `KB` 后自动轮转 | `128` |
 | `--no-probe` | 关闭 ICMP 探测 | 关闭 |
 
 ## 实验记录
