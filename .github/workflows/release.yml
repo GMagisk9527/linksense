@@ -73,11 +73,17 @@ jobs:
           BIN_PATH="${GITHUB_WORKSPACE}/target/${{ matrix.rust_target }}/release/linksense"
           cp -r "${GITHUB_WORKSPACE}/openwrt" /tmp/sdk/package/linksense
           cp "${GITHUB_WORKSPACE}/LICENSE" /tmp/sdk/package/linksense/LICENSE
-          cp -r "${GITHUB_WORKSPACE}/luci-app-linksense" /tmp/sdk/package/luci-app-linksense
-          cp "${GITHUB_WORKSPACE}/LICENSE" /tmp/sdk/package/luci-app-linksense/LICENSE
+          if [ "${{ matrix.arch }}" = "aarch64_cortex-a53" ]; then
+            git clone --depth 1 --branch openwrt-25.12 https://github.com/openwrt/luci.git /tmp/luci
+            make -C /tmp/luci/modules/luci-base/src po2lmo
+            cp -r "${GITHUB_WORKSPACE}/luci-app-linksense" /tmp/sdk/package/luci-app-linksense
+            cp "${GITHUB_WORKSPACE}/LICENSE" /tmp/sdk/package/luci-app-linksense/LICENSE
+          fi
           cd /tmp/sdk
           echo "CONFIG_PACKAGE_linksense=m" >> .config
-          echo "CONFIG_PACKAGE_luci-app-linksense=m" >> .config
+          if [ "${{ matrix.arch }}" = "aarch64_cortex-a53" ]; then
+            echo "CONFIG_PACKAGE_luci-app-linksense=m" >> .config
+          fi
           make defconfig
           make package/linksense/compile \
             V=s \
@@ -86,7 +92,10 @@ jobs:
           if [ "${{ matrix.arch }}" = "aarch64_cortex-a53" ]; then
             make package/luci-app-linksense/compile \
               V=s \
-              PKG_VERSION="${{ steps.ver.outputs.version }}"
+              PKG_VERSION="${{ steps.ver.outputs.version }}" \
+              PO2LMO=/tmp/luci/modules/luci-base/src/po2lmo
+            test -s /tmp/sdk/build_dir/target-aarch64_cortex-a53_musl/luci-app-linksense-${{ steps.ver.outputs.version }}/linksense.zh-cn.lmo
+            ls -lh /tmp/sdk/build_dir/target-aarch64_cortex-a53_musl/luci-app-linksense-${{ steps.ver.outputs.version }}/linksense.zh-cn.lmo
           fi
 
       - name: Collect artifacts

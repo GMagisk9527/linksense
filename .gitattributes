@@ -4,6 +4,7 @@ openwrt/files/* text eol=lf
 luci-app-linksense/Makefile text eol=lf
 luci-app-linksense/root/** text eol=lf
 luci-app-linksense/htdocs/** text eol=lf
+luci-app-linksense/po/** text eol=lf
 .github/workflows/* text eol=lf
 *.rs text eol=lf
 *.toml text eol=lf

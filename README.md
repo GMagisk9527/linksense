@@ -65,10 +65,10 @@ Output: `target/aarch64-unknown-linux-musl/release/linksense`
 Download the matching `.apk` (`aarch64_cortex-a53` or `x86_64`) from [GitHub Releases](https://github.com/GMagisk9527/linksense/releases) once a `v*` tag is published:
 
 ```sh
-apk add --allow-untrusted linksense-0.1.2-aarch64_cortex-a53.apk luci-app-linksense-0.1.2-all.apk
+apk add --allow-untrusted linksense-0.1.3-aarch64_cortex-a53.apk luci-app-linksense-0.1.3-all.apk
 ```
 
-The service is disabled by default (`enabled '0'`). Enable it from **Services → LinkSense** in LuCI or via UCI:
+The service is disabled by default (`enabled '0'`). Enable it from **Services → LinkSense** (includes Simplified Chinese translation) or via UCI:
 
 ```sh
 uci set linksense.main.enabled='1'

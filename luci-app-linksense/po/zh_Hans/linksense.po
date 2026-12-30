@@ -1,0 +1,106 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: zh_CN\n"
+
+msgid "Stopped"
+msgstr "已停止"
+
+msgid "Enable LinkSense below and click Save & Apply to start shadow monitoring."
+msgstr "在下方勾选启用 LinkSense 并点击「保存并应用」，即可开始只读影子观测。"
+
+msgid "Starting / waiting for status.json"
+msgstr "启动中 / 等待 status.json"
+
+msgid "Hardware flow offloading (HFO) is enabled — traffic may bypass tc/eBPF."
+msgstr "检测到已开启硬件流量分载（HFO）——流量可能绕过 tc / eBPF。"
+
+msgid "Active WAN traffic appears to bypass the shaping qdisc (tx=%s, rx=%s)."
+msgstr "检测到活跃 WAN 流量疑似绕过了塑形队列（tx=%s，rx=%s）。"
+
+msgid "Service / Memory"
+msgstr "服务状态 / 内存"
+
+msgid "Running (shadow / read-only)"
+msgstr "运行中（只读影子模式）"
+
+msgid "Throughput (WAN)"
+msgstr "WAN 吞吐量"
+
+msgid "Latency (Probe)"
+msgstr "探测延迟"
+
+msgid "Reflectors"
+msgstr "ICMP 反射点"
+
+msgid "Offloading"
+msgstr "分载状态"
+
+msgid "WAN / IFB Qdisc"
+msgstr "WAN / IFB 队列"
+
+msgid "Shadow DL State"
+msgstr "下行影子状态"
+
+msgid "Shadow UL State"
+msgstr "上行影子状态"
+
+msgid "Logging"
+msgstr "日志配置"
+
+msgid "Custom log path configured (%s). View it via SSH; built-in preview reads /tmp/linksense.log."
+msgstr "已配置自定义日志路径（%s），请通过 SSH 查看；内置预览仅读取 /tmp/linksense.log。"
+
+msgid "No log entries yet."
+msgstr "暂无日志。"
+
+msgid "LinkSense"
+msgstr "LinkSense"
+
+msgid "Zero-config link-sensing AQM observer (shadow mode, read-only)."
+msgstr "免手填带宽的链路感知 AQM 观测器（只读影子模式）。"
+
+msgid "Live Status"
+msgstr "实时状态"
+
+msgid "Recent Logs (last 30 lines)"
+msgstr "最近日志（最后 30 行）"
+
+msgid "Settings"
+msgstr "设置"
+
+msgid "Enable service"
+msgstr "启用服务"
+
+msgid "WAN interface"
+msgstr "WAN 接口"
+
+msgid "IFB interface (optional)"
+msgstr "IFB 接口（可选）"
+
+msgid "ICMP reflectors"
+msgstr "ICMP 反射点"
+
+msgid "Sampling interval (ms)"
+msgstr "采样间隔（ms）"
+
+msgid "Probe timeout (ms)"
+msgstr "探测超时（ms）"
+
+msgid "Disable ICMP probing"
+msgstr "关闭 ICMP 探测"
+
+msgid "Log level"
+msgstr "日志级别"
+
+msgid "Rotating log file"
+msgstr "轮转日志路径"
+
+msgid "Max log size (KiB)"
+msgstr "单份日志上限（KiB）"
+
+msgid "Status JSON path"
+msgstr "状态 JSON 路径"
+
+msgid "CSV log file (optional)"
+msgstr "CSV 日志路径（可选）"

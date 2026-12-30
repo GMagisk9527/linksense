@@ -52,10 +52,10 @@ flowchart LR
 发布 `v*` tag 后，可在 [GitHub Releases](https://github.com/GMagisk9527/linksense/releases) 下载对应架构的 `.apk`（`aarch64_cortex-a53` 或 `x86_64`）：
 
 ```sh
-apk add --allow-untrusted linksense-0.1.2-aarch64_cortex-a53.apk luci-app-linksense-0.1.2-all.apk
+apk add --allow-untrusted linksense-0.1.3-aarch64_cortex-a53.apk luci-app-linksense-0.1.3-all.apk
 ```
 
-安装后默认关闭（`enabled '0'`），可在 LuCI 后台 **「服务 → LinkSense」** 或通过 UCI 启用：
+安装后默认关闭（`enabled '0'`），可在 LuCI 后台 **「服务 → LinkSense」**（内置简体中文翻译）或通过 UCI 启用：
 
 ```sh
 uci set linksense.main.enabled='1'
