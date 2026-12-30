@@ -241,13 +241,24 @@ fn should_log_transition(
     dec: &DirectionDecision,
     prev_mode: LinkMode,
     prev_logged_cap: Option<f64>,
+    hold_log_counter: &mut u32,
 ) -> Option<LogLevel> {
+    if dec.reason != "hold_local_queue" {
+        *hold_log_counter = 0;
+    }
     if dec.mode != prev_mode {
         return Some(LogLevel::Info);
     }
     match dec.reason {
-        "capture_isp_bloat" | "cut_isp_bloat" | "hold_local_queue" | "relax_to_free" => {
-            Some(LogLevel::Info)
+        "capture_isp_bloat" | "cut_isp_bloat" | "relax_to_free" => Some(LogLevel::Info),
+        "hold_local_queue" => {
+            let emit = *hold_log_counter % 16 == 0;
+            *hold_log_counter = hold_log_counter.saturating_add(1);
+            if emit {
+                Some(LogLevel::Info)
+            } else {
+                Some(LogLevel::Debug)
+            }
         }
         "shadow_track_bloat" => {
             let moved = match (prev_logged_cap, dec.cap_mbps) {
@@ -460,6 +471,7 @@ fn main() {
     let mut last_status_write: Option<Instant> = None;
     let mut last_modes = (LinkMode::Free, LinkMode::Free);
     let mut last_logged_caps: (Option<f64>, Option<f64>) = (None, None);
+    let mut hold_log_counters: (u32, u32) = (0, 0);
     let mut last_bypass = (BypassStatus::NoShaper, BypassStatus::NoShaper);
     let mut last_offload = offload_state.clone();
     let mut tick: u64 = 0;
@@ -653,7 +665,12 @@ fn main() {
             local_drops_delta: wan_q_drops_d,
         });
 
-        if let Some(lvl) = should_log_transition(&dl_dec, last_modes.0, last_logged_caps.0) {
+        if let Some(lvl) = should_log_transition(
+            &dl_dec,
+            last_modes.0,
+            last_logged_caps.0,
+            &mut hold_log_counters.0,
+        ) {
             log.log(
                 lvl,
                 "ctrl",
@@ -672,7 +689,12 @@ fn main() {
                 last_logged_caps.0 = dl_dec.cap_mbps;
             }
         }
-        if let Some(lvl) = should_log_transition(&ul_dec, last_modes.1, last_logged_caps.1) {
+        if let Some(lvl) = should_log_transition(
+            &ul_dec,
+            last_modes.1,
+            last_logged_caps.1,
+            &mut hold_log_counters.1,
+        ) {
             log.log(
                 lvl,
                 "ctrl",

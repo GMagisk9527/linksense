@@ -1,4 +1,4 @@
-//! Zero-config dual-signal bottleneck-capture state machine (V2.2, ceiling-aware AIMD).
+//! Zero-config dual-signal bottleneck-capture state machine (V2.3, deadlock-free AIMD).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkMode {
@@ -81,6 +81,7 @@ pub struct ShadowController {
     smooth_mbps: f64,
     cooldown: u32,
     clean_sat_streak: u32,
+    local_hold_streak: u32,
     idle_ticks: u32,
     relax_counter: u32,
     cong_delta_ms: f64,
@@ -111,6 +112,7 @@ impl Default for ShadowController {
             smooth_mbps: 0.0,
             cooldown: 0,
             clean_sat_streak: 0,
+            local_hold_streak: 0,
             idle_ticks: 0,
             relax_counter: 0,
             cong_delta_ms: 15.0,
@@ -174,6 +176,7 @@ impl ShadowController {
 
         if !active {
             self.clean_sat_streak = 0;
+            self.local_hold_streak = 0;
             self.idle_ticks = self.idle_ticks.saturating_add(1);
             if self.idle_ticks >= self.history_reset_ticks {
                 self.reset_active_window();
@@ -214,7 +217,21 @@ impl ShadowController {
         if congested {
             self.clean_sat_streak = 0;
             if local_busy {
-                return self.decision("hold_local_queue");
+                // Sparse ICMP probes bypass elephant flows in fq_codel (~0-5 ms),
+                // so sustained large delay deltas (>= 20 ms for >= 4 ticks) indicate
+                // upstream ISP bloat even while the local qdisc is busy (dual-queue deadlock).
+                let severe_bloat = delta.is_some_and(|d| d >= 20.0);
+                if severe_bloat {
+                    self.local_hold_streak = self.local_hold_streak.saturating_add(1);
+                } else {
+                    self.local_hold_streak = 0;
+                }
+                if self.local_hold_streak < 4 {
+                    return self.decision("hold_local_queue");
+                }
+                self.local_hold_streak = 0;
+            } else {
+                self.local_hold_streak = 0;
             }
             if self.cooldown > 0 {
                 return self.decision("cooldown");
@@ -272,6 +289,7 @@ impl ShadowController {
         }
 
         if self.mode == LinkMode::Locked && calm {
+            self.local_hold_streak = 0;
             if let Some(cap) = self.cap_mbps {
                 if inp.rate_mbps >= cap * 0.80 {
                     self.clean_sat_streak = self.clean_sat_streak.saturating_add(1);
@@ -305,6 +323,7 @@ impl ShadowController {
         }
 
         self.clean_sat_streak = 0;
+        self.local_hold_streak = 0;
         self.decision(if self.mode == LinkMode::Free { "free_ok" } else { "locked_hold" })
     }
 
@@ -589,5 +608,56 @@ mod tests {
             after_dip > 75.0,
             "single low-rate dip caused cliff cut to {after_dip}"
         );
+    }
+
+    #[test]
+    fn breaks_dual_queue_deadlock_on_sustained_severe_bloat() {
+        let mut c = ShadowController::with_min_cap(5.0);
+        // Lock at 102.5M (just above ISP wire wall).
+        c.step(DirectionInput {
+            rate_mbps: 103.6,
+            peer_rate_mbps: 4.0,
+            delay_delta_ms: Some(26.0),
+            has_local_qdisc: true,
+            local_backlog_bytes: 0,
+            local_drops_delta: 0,
+        });
+        // Push cap up via several ticks to simulate sitting on the ISP wall at 102.5M.
+        for _ in 0..4 {
+            let d = c.step(DirectionInput {
+                rate_mbps: 103.6,
+                peer_rate_mbps: 4.0,
+                delay_delta_ms: Some(1.0),
+                has_local_qdisc: true,
+                local_backlog_bytes: 0,
+                local_drops_delta: 0,
+            });
+            let _ = d;
+        }
+        let before = c.decision("pre").cap_mbps.unwrap();
+
+        // First 3 ticks of severe bloat with busy local fq_codel still hold.
+        for _ in 0..3 {
+            let d = c.step(DirectionInput {
+                rate_mbps: 103.6,
+                peer_rate_mbps: 4.5,
+                delay_delta_ms: Some(80.0),
+                has_local_qdisc: true,
+                local_backlog_bytes: 350_000,
+                local_drops_delta: 20,
+            });
+            assert_eq!(d.reason, "hold_local_queue");
+        }
+        // 4th consecutive severe tick breaks the deadlock and cuts cap.
+        let d4 = c.step(DirectionInput {
+            rate_mbps: 103.6,
+            peer_rate_mbps: 4.5,
+            delay_delta_ms: Some(80.0),
+            has_local_qdisc: true,
+            local_backlog_bytes: 350_000,
+            local_drops_delta: 20,
+        });
+        assert_eq!(d4.reason, "cut_isp_bloat");
+        assert!(d4.cap_mbps.unwrap() < before);
     }
 }
