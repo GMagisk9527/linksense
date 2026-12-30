@@ -19,6 +19,8 @@ pub struct Config {
     pub log_level: LogLevel,
     pub log_max_kb: u64,
     pub no_probe: bool,
+    pub shape: bool,
+    pub min_cap_mbps: f64,
     pub offload_check_every: u64,
 }
 
@@ -43,6 +45,8 @@ impl Default for Config {
             log_level: LogLevel::Info,
             log_max_kb: 128,
             no_probe: false,
+            shape: false,
+            min_cap_mbps: 5.0,
             offload_check_every: 40,
         }
     }
@@ -51,7 +55,7 @@ impl Default for Config {
 pub fn print_usage() {
     eprintln!(
         "\
-linksense {} — Zero-config link-sensing observer (shadow mode, read-only)
+linksense {} — Zero-config link-sensing AQM observer & opt-in shaper
 
 USAGE:
   linksense [OPTIONS]
@@ -71,6 +75,8 @@ OPTIONS:
   --log-level <LEVEL>     Log level: error|warn|info|debug (default: info)
   --log-max-kb <KB>       Max size per log file before rotating to .1 (default: 128)
   --no-probe              Skip ICMP probing (stats + qdisc + offload checks only)
+  --shape                 Enable opt-in closed-loop tbf+fq_codel shaping (default: off / shadow)
+  --min-cap-mbps <MBPS>   Safety floor for active shaping rate in Mbps (default: 5.0)
   -h, --help              Show this help message
 ",
         env!("CARGO_PKG_VERSION")
@@ -159,6 +165,17 @@ pub fn parse_args() -> Result<Config, String> {
             "--once" => cfg.once = true,
             "--csv" => cfg.csv = true,
             "--no-probe" => cfg.no_probe = true,
+            "--shape" => cfg.shape = true,
+            "--min-cap-mbps" => {
+                let raw = args.next().ok_or("missing value for --min-cap-mbps")?;
+                let v: f64 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --min-cap-mbps: {raw}"))?;
+                if !v.is_finite() || v < 1.0 || v > 10_000.0 {
+                    return Err("--min-cap-mbps must be in 1.0..=10000.0".to_string());
+                }
+                cfg.min_cap_mbps = v;
+            }
             "-h" | "--help" => {
                 print_usage();
                 std::process::exit(0);

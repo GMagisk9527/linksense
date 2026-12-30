@@ -1,8 +1,8 @@
 [package]
 name = "linksense"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2021"
-description = "Zero-config link-sensing observer and offload checker for OpenWrt (shadow mode, read-only)"
+description = "Zero-config link-sensing AQM observer and opt-in Netlink shaper for OpenWrt"
 
 [profile.release]
 opt-level = "z"

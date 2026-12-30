@@ -7,7 +7,7 @@ STOP=10
 PROG=/usr/sbin/linksense
 
 start_service() {
-	local enabled iface ifb targets interval_ms probe_timeout_ms csv_file status_file log_file log_level log_max_kb no_probe
+	local enabled iface ifb targets interval_ms probe_timeout_ms csv_file status_file log_file log_level log_max_kb no_probe shape min_cap_mbps
 
 	config_load linksense
 	config_get_bool enabled main enabled 0
@@ -24,6 +24,8 @@ start_service() {
 	config_get log_level main log_level 'info'
 	config_get log_max_kb main log_max_kb '128'
 	config_get_bool no_probe main no_probe 0
+	config_get_bool shape main shape 0
+	config_get min_cap_mbps main min_cap_mbps '5'
 
 	[ -n "$status_file" ] && mkdir -p "$(dirname "$status_file")"
 	[ -n "$log_file" ] && mkdir -p "$(dirname "$log_file")"
@@ -39,6 +41,10 @@ start_service() {
 	procd_append_param command --log-max-kb "$log_max_kb"
 	[ -n "$log_file" ] && procd_append_param command --log-file "$log_file"
 	[ "$no_probe" -eq 1 ] && procd_append_param command --no-probe
+	if [ "$shape" -eq 1 ]; then
+		procd_append_param command --shape
+		procd_append_param command --min-cap-mbps "$min_cap_mbps"
+	fi
 	[ -n "$status_file" ] && procd_append_param command --status-file "$status_file"
 	[ -n "$csv_file" ] && procd_append_param command --csv-file "$csv_file"
 	procd_set_param respawn 3600 5 5

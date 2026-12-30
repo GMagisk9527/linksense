@@ -209,6 +209,37 @@ pub fn summarize_for_ifindex(entries: &[QdiscEntry], ifindex: i32) -> QdiscSnaps
         }
     }
 
+    if root.kind == "tbf" {
+        let children: Vec<&QdiscEntry> = iface_entries
+            .iter()
+            .copied()
+            .filter(|e| e.parent == root.handle && e.kind != "tbf")
+            .collect();
+        let mut drops = root.drops;
+        let mut backlog = root.backlog;
+        let mut qlen = root.qlen;
+        let mut overlimits = root.overlimits;
+        let mut kind = root.kind.clone();
+        if let Some(child) = children.first() {
+            kind = format!("tbf({})", child.kind);
+            drops = drops.max(child.drops);
+            backlog = backlog.max(child.backlog);
+            qlen = qlen.max(child.qlen);
+            overlimits = overlimits.max(child.overlimits);
+        }
+        return QdiscSnapshot {
+            present: true,
+            root_kind: kind,
+            bytes: root.bytes,
+            packets: root.packets as u64,
+            qlen,
+            backlog,
+            drops,
+            overlimits,
+            has_stats: root.has_basic_stats || root.has_queue_stats,
+        };
+    }
+
     QdiscSnapshot {
         present: true,
         root_kind: root.kind.clone(),
@@ -527,5 +558,42 @@ mod tests {
         assert_eq!(snap.packets, 30);
         assert_eq!(snap.backlog, 2000);
         assert_eq!(snap.drops, 3);
+    }
+
+    #[test]
+    fn formats_tbf_parent_with_fq_codel_child_drops() {
+        let entries = vec![
+            QdiscEntry {
+                ifindex: 3,
+                handle: 0x0001_0000,
+                parent: TC_H_ROOT,
+                kind: "tbf".to_string(),
+                bytes: 5000,
+                packets: 50,
+                backlog: 1024,
+                drops: 0,
+                has_basic_stats: true,
+                ..Default::default()
+            },
+            QdiscEntry {
+                ifindex: 3,
+                handle: 0x0010_0000,
+                parent: 0x0001_0000,
+                kind: "fq_codel".to_string(),
+                bytes: 5000,
+                packets: 50,
+                qlen: 3,
+                backlog: 4500,
+                drops: 4,
+                has_basic_stats: true,
+                ..Default::default()
+            },
+        ];
+        let snap = summarize_for_ifindex(&entries, 3);
+        assert_eq!(snap.root_kind, "tbf(fq_codel)");
+        assert!(snap.is_shaping_capable());
+        assert_eq!(snap.qlen, 3);
+        assert_eq!(snap.backlog, 4500);
+        assert_eq!(snap.drops, 4);
     }
 }

@@ -104,3 +104,21 @@ msgstr "状态 JSON 路径"
 
 msgid "CSV log file (optional)"
 msgstr "CSV 日志路径（可选）"
+
+msgid "Shaping circuit breaker triggered (%s); fell back to shadow mode."
+msgstr "已触发塑形熔断保护（%s），自动退回只读影子模式。"
+
+msgid "Running (active shaping)"
+msgstr "运行中（主动塑形模式）"
+
+msgid "Active Shaping"
+msgstr "主动塑形"
+
+msgid "Disabled (shadow mode)"
+msgstr "未启用（只读影子模式）"
+
+msgid "Enable active shaping (V2.1)"
+msgstr "开启主动塑形（V2.1）"
+
+msgid "Shaping safety floor (Mbps)"
+msgstr "主动塑形安全下限（Mbps）"

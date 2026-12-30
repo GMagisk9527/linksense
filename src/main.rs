@@ -4,6 +4,7 @@ mod logger;
 mod netlink;
 mod offload;
 mod probe;
+mod shaper;
 mod stats;
 
 use std::fs::{self, File};
@@ -24,6 +25,8 @@ use netlink::QdiscSnapshot;
 use offload::{detect_offload, BypassDetector, BypassStatus, OffloadConfig};
 use probe::platform::IcmpProber;
 use probe::ProbeSample;
+use shaper::linux::NetlinkShaper;
+use shaper::FREE_PASS_THROUGH_MBPS;
 use stats::{read_iface_counters, read_rss_kb, NetRates};
 
 const CSV_HEADER: &str = "ts_ms,rx_mbps,tx_mbps,rtt_ms,rtt_delta_ms,dl_owd_delta_ms,ul_owd_delta_ms,owd_ok,wan_qdisc,wan_qlen,wan_backlog,wan_drops_d,ifb_qdisc,ifb_backlog,bypass_tx,bypass_rx,dl_mode,dl_cap_mbps,dl_smooth_mbps,dl_reason,ul_mode,ul_cap_mbps,ul_smooth_mbps,ul_reason,rss_kb";
@@ -118,6 +121,12 @@ struct StatusPayload<'a> {
     ul: &'a DirectionDecision,
     log_file: Option<&'a str>,
     log_level: &'a str,
+    shape_enabled: bool,
+    shape_active: bool,
+    dl_applied_mbps: Option<f64>,
+    ul_applied_mbps: Option<f64>,
+    ifb_created: bool,
+    circuit_breaker: Option<&'a str>,
 }
 
 fn format_status_json(p: &StatusPayload<'_>) -> String {
@@ -131,6 +140,10 @@ fn format_status_json(p: &StatusPayload<'_>) -> String {
     };
     let wan_kind = if p.wan_q.present { p.wan_q.root_kind.as_str() } else { "none" };
     let ifb_kind = if p.ifb_q.present { p.ifb_q.root_kind.as_str() } else { "none" };
+    let cb_json = match p.circuit_breaker {
+        Some(s) => format!("\"{}\"", json_escape(s)),
+        None => "null".to_string(),
+    };
     let targets_json = p
         .targets
         .iter()
@@ -148,6 +161,7 @@ fn format_status_json(p: &StatusPayload<'_>) -> String {
             "\"rates\":{{\"rx_mbps\":{:.3},\"tx_mbps\":{:.3},\"rx_pps\":{:.1},\"tx_pps\":{:.1}}},",
             "\"probe\":{{\"enabled\":{},\"rtt_ms\":{},\"rtt_delta_ms\":{},\"dl_owd_delta_ms\":{},\"ul_owd_delta_ms\":{},\"owd_replies\":{},\"rtt_replies\":{},\"targets\":[{}]}},",
             "\"bypass\":{{\"tx\":\"{}\",\"rx\":\"{}\"}},",
+            "\"shaping\":{{\"enabled\":{},\"active\":{},\"dl_applied_mbps\":{},\"ul_applied_mbps\":{},\"ifb_created\":{},\"circuit_breaker\":{}}},",
             "\"dl\":{{\"mode\":\"{}\",\"cap_mbps\":{},\"smooth_mbps\":{:.2},\"peak_mbps\":{:.2},\"last_cap_mbps\":{},\"reason\":\"{}\"}},",
             "\"ul\":{{\"mode\":\"{}\",\"cap_mbps\":{},\"smooth_mbps\":{:.2},\"peak_mbps\":{:.2},\"last_cap_mbps\":{},\"reason\":\"{}\"}}}}\n"
         ),
@@ -189,6 +203,12 @@ fn format_status_json(p: &StatusPayload<'_>) -> String {
         targets_json,
         p.bypass_tx.as_str(),
         p.bypass_rx.as_str(),
+        p.shape_enabled,
+        p.shape_active,
+        fmt_json_opt(p.dl_applied_mbps),
+        fmt_json_opt(p.ul_applied_mbps),
+        p.ifb_created,
+        cb_json,
         p.dl.mode.as_str(),
         fmt_json_opt(p.dl.cap_mbps),
         p.dl.smooth_mbps,
@@ -274,10 +294,19 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let ifb_ifindex = cfg.ifb.as_deref().and_then(|name| match get_ifindex(name) {
+    let effective_ifb_name = cfg.ifb.clone().or_else(|| {
+        if cfg.shape {
+            Some("ifb0".to_string())
+        } else {
+            None
+        }
+    });
+    let mut ifb_ifindex = effective_ifb_name.as_deref().and_then(|name| match get_ifindex(name) {
         Ok(i) => Some(i),
         Err(e) => {
-            log.warn("main", &format!("IFB interface '{name}' not found ({e}); continuing without IFB"));
+            if !cfg.shape {
+                log.warn("main", &format!("IFB interface '{name}' not found ({e}); continuing without IFB"));
+            }
             None
         }
     });
@@ -302,6 +331,49 @@ fn main() {
             }
         }
     };
+
+    let mut shaper: Option<NetlinkShaper> = None;
+    let mut circuit_breaker: Option<&'static str> = None;
+    if cfg.shape {
+        if offload_state.hfo_enabled || offload_state.nft_flowtable_hw_offload {
+            circuit_breaker = Some("hfo_conflict");
+            log.error("shape", "HFO/hardware flow offload active; refusing to attach shaper (falling back to shadow mode)");
+        } else {
+            let ifb_name = effective_ifb_name.as_deref().unwrap_or("ifb0");
+            match NetlinkShaper::open(wan_ifindex, ifb_name) {
+                Ok(mut s) => match s.attach() {
+                    Ok((attached_ifb, warns)) => {
+                        for w in warns {
+                            log.warn("shape", &w);
+                        }
+                        if let Some(idx) = attached_ifb {
+                            ifb_ifindex = Some(idx);
+                        }
+                        log.info(
+                            "shape",
+                            &format!(
+                                "active shaping attached wan={} (tbf+fq_codel) ifb={} active={} created={} min_cap={:.1}M",
+                                cfg.iface,
+                                ifb_name,
+                                s.ifb_active(),
+                                s.ifb_created(),
+                                cfg.min_cap_mbps
+                            ),
+                        );
+                        shaper = Some(s);
+                    }
+                    Err(e) => {
+                        circuit_breaker = Some("attach_failed");
+                        log.error("shape", &format!("failed attaching shaper ({e}); continuing in shadow mode"));
+                    }
+                },
+                Err(e) => {
+                    circuit_breaker = Some("netlink_open_failed");
+                    log.error("shape", &format!("failed opening shaping netlink socket ({e}); continuing in shadow mode"));
+                }
+            }
+        }
+    }
 
     let mut prev_wan = match read_iface_counters(&cfg.iface) {
         Ok(c) => c,
@@ -334,14 +406,20 @@ fn main() {
         None => None,
     };
 
+    let run_mode = if shaper.is_some() {
+        "active-shaping"
+    } else {
+        "shadow/read-only"
+    };
     log.info(
         "main",
         &format!(
-            "linksense {} (shadow/read-only) starting iface={} ifindex={} ifb={} interval={}ms timeout={}ms log_level={} log_file={} log_max_kb={} status_file={}",
+            "linksense {} ({}) starting iface={} ifindex={} ifb={} interval={}ms timeout={}ms log_level={} log_file={} log_max_kb={} status_file={}",
             env!("CARGO_PKG_VERSION"),
+            run_mode,
             cfg.iface,
             wan_ifindex,
-            cfg.ifb.as_deref().unwrap_or("-"),
+            effective_ifb_name.as_deref().unwrap_or("-"),
             cfg.interval_ms,
             cfg.probe_timeout_ms,
             cfg.log_level.config_name(),
@@ -370,8 +448,9 @@ fn main() {
         println!("{CSV_HEADER}");
     }
 
-    let mut dl_ctrl = ShadowController::default();
-    let mut ul_ctrl = ShadowController::default();
+    let min_cap = if cfg.shape { cfg.min_cap_mbps } else { 2.0 };
+    let mut dl_ctrl = ShadowController::with_min_cap(min_cap);
+    let mut ul_ctrl = ShadowController::with_min_cap(min_cap);
     let mut bypass_tx = BypassDetector::default();
     let mut bypass_rx = BypassDetector::default();
 
@@ -549,6 +628,13 @@ fn main() {
                 ),
             );
         }
+        if (b_tx == BypassStatus::Suspected || b_rx == BypassStatus::Suspected) && shaper.is_some() {
+            log.error("shape", "traffic bypass suspected; tearing down shaper and falling back to shadow mode");
+            if let Some(mut s) = shaper.take() {
+                s.teardown();
+            }
+            circuit_breaker = Some("bypass_suspected");
+        }
 
         let dl_dec = dl_ctrl.step(DirectionInput {
             rate_mbps: rates.rx_mbps,
@@ -614,6 +700,50 @@ fn main() {
             }
             if offload_state.hfo_enabled || offload_state.nft_flowtable_hw_offload {
                 log.warn("offload", &format!("hardware flow offloading active: {}", offload_state.summary()));
+                if let Some(mut s) = shaper.take() {
+                    s.teardown();
+                    circuit_breaker = Some("hfo_conflict");
+                    log.error("shape", "HFO enabled at runtime; tore down shaper and fell back to shadow mode");
+                }
+            }
+        }
+
+        if let Some(s) = shaper.as_mut() {
+            let target_dl = match dl_dec.mode {
+                LinkMode::Free => FREE_PASS_THROUGH_MBPS,
+                LinkMode::Locked => dl_dec.cap_mbps.unwrap_or(FREE_PASS_THROUGH_MBPS),
+            };
+            let target_ul = match ul_dec.mode {
+                LinkMode::Free => FREE_PASS_THROUGH_MBPS,
+                LinkMode::Locked => ul_dec.cap_mbps.unwrap_or(FREE_PASS_THROUGH_MBPS),
+            };
+            match s.set_dl_rate(target_dl, dl_dec.mode != last_modes.0) {
+                Ok(true) => {
+                    let label = if dl_dec.mode == LinkMode::Free {
+                        "unthrottled".to_string()
+                    } else {
+                        format!("{target_dl:.2}M")
+                    };
+                    log.info("shape", &format!("DL tbf rate -> {label} ({})", dl_dec.reason));
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    log.warn("shape", &format!("DL rate update failed ({e})"));
+                }
+            }
+            match s.set_ul_rate(target_ul, ul_dec.mode != last_modes.1) {
+                Ok(true) => {
+                    let label = if ul_dec.mode == LinkMode::Free {
+                        "unthrottled".to_string()
+                    } else {
+                        format!("{target_ul:.2}M")
+                    };
+                    log.info("shape", &format!("UL tbf rate -> {label} ({})", ul_dec.reason));
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    log.warn("shape", &format!("UL rate update failed ({e})"));
+                }
             }
         }
 
@@ -691,7 +821,7 @@ fn main() {
                     ts_ms,
                     uptime_secs: started.elapsed().as_secs(),
                     iface: &cfg.iface,
-                    ifb: cfg.ifb.as_deref(),
+                    ifb: effective_ifb_name.as_deref(),
                     rss_kb: rss,
                     offload: &offload_state,
                     wan_q: &curr_wan_q,
@@ -708,6 +838,12 @@ fn main() {
                     ul: &ul_dec,
                     log_file: cfg.log_file.as_deref(),
                     log_level: cfg.log_level.config_name(),
+                    shape_enabled: cfg.shape,
+                    shape_active: shaper.is_some(),
+                    dl_applied_mbps: shaper.as_ref().and_then(|s| s.dl_applied_mbps()),
+                    ul_applied_mbps: shaper.as_ref().and_then(|s| s.ul_applied_mbps()),
+                    ifb_created: shaper.as_ref().map(|s| s.ifb_created()).unwrap_or(false),
+                    circuit_breaker,
                 });
                 if let Err(e) = write_status_atomic(status_path, &json) {
                     if last_err_log.map(|t| now.duration_since(t) >= Duration::from_secs(10)).unwrap_or(true) {
@@ -773,6 +909,10 @@ fn main() {
         }
     }
 
+    if let Some(mut s) = shaper.take() {
+        s.teardown();
+        log.info("shape", "shaper torn down cleanly; restored original WAN/IFB qdiscs");
+    }
     if let Some(mut w) = csv_writer {
         let _ = w.flush();
     }
@@ -868,10 +1008,17 @@ mod tests {
             ul: &ul,
             log_file: Some("/tmp/linksense.log"),
             log_level: "info",
+            shape_enabled: true,
+            shape_active: true,
+            dl_applied_mbps: Some(91.2),
+            ul_applied_mbps: Some(10_000.0),
+            ifb_created: true,
+            circuit_breaker: None,
         });
         assert!(json.contains("\"iface\":\"wan\\\"0\""));
         assert!(json.contains("\"ifb\":null"));
         assert!(json.contains("\"log\":{\"level\":\"info\",\"file\":\"/tmp/linksense.log\"}"));
+        assert!(json.contains("\"shaping\":{\"enabled\":true,\"active\":true,\"dl_applied_mbps\":91.20,\"ul_applied_mbps\":10000.00,\"ifb_created\":true,\"circuit_breaker\":null}"));
         assert!(json.contains("\"ul_owd_delta_ms\":null"));
         assert!(json.contains("\"cap_mbps\":69.80"));
         assert!(json.contains("{\"ip\":\"223.5.5.5\",\"mode\":\"ts\"}"));

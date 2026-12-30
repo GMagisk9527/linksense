@@ -4,7 +4,7 @@
 
 面向 OpenWrt（`aarch64_cortex-a53`、ImmortalWrt 25.12+）的**免手填带宽、链路感知 AQM 观测器与影子控制器**，基于**纯 Rust（仅 `std`，零外部依赖）**编写。
 
-`linksense` V1 严格运行在**只读（影子）模式**：不会修改 `tc`、`nftables`、防火墙或分载设置。
+`linksense` 默认严格运行在**只读（影子）模式**。从 **V2.1（`0.2.0`）** 起，新增默认关闭的**纯 Netlink 闭环主动塑形（`--shape`）**：不依赖 `tc` CLI，在 `wan` 出口与 `ifb0` 下行挂载 `tbf + fq_codel` 动态限速，停止/退出自动清理恢复原始队列，并内置 HFO / 绕过熔断保护。
 
 ## 为什么做这个
 
@@ -52,7 +52,9 @@ flowchart LR
 发布 `v*` tag 后，可在 [GitHub Releases](https://github.com/GMagisk9527/linksense/releases) 下载对应架构的 `.apk`（`aarch64_cortex-a53` 或 `x86_64`）：
 
 ```sh
-apk add --allow-untrusted linksense-0.1.5-aarch64_cortex-a53.apk luci-app-linksense-0.1.5-all.apk
+apk add --allow-untrusted linksense-0.2.0-aarch64_cortex-a53.apk luci-app-linksense-0.2.0-all.apk
+# 可选：开启主动塑形（--shape）进行下行（ingress）塑形时需要 ifb 内核模块：
+apk add kmod-ifb
 ```
 
 安装后默认关闭（`enabled '0'`），可在 LuCI 后台 **「服务 → LinkSense」**（内置简体中文翻译）或通过 UCI 启用：
@@ -105,6 +107,8 @@ ssh root@<路由器IP> 'chmod +x /tmp/linksense && /tmp/linksense --iface wan --
 | `--log-level <LEVEL>` | 日志级别：`error` / `warn` / `info` / `debug` | `info` |
 | `--log-max-kb <KB>` | 单份日志文件达到 `KB` 后自动轮转 | `128` |
 | `--no-probe` | 关闭 ICMP 探测 | 关闭 |
+| `--shape` | 开启主动闭环 `tbf+fq_codel` 塑形（退出自动清理 + HFO/绕过熔断） | 关闭 |
+| `--min-cap-mbps <MBPS>` | 主动塑形安全速率下限（Mbps） | `5.0` |
 
 ## 实验记录
 

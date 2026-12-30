@@ -51,14 +51,20 @@ function renderStatusContent(running, st) {
 		alerts.push(E('div', { 'class': 'alert-message error' },
 			_('Active WAN traffic appears to bypass the shaping qdisc (tx=%s, rx=%s).').format(st.bypass.tx, st.bypass.rx)));
 	}
+	if (st.shaping && st.shaping.circuit_breaker) {
+		alerts.push(E('div', { 'class': 'alert-message warning' },
+			_('Shaping circuit breaker triggered (%s); fell back to shadow mode.').format(st.shaping.circuit_breaker)));
+	}
 
+	const shapeActive = st.shaping && st.shaping.active;
+	const modeBadge = shapeActive ? _('Running (active shaping)') : _('Running (shadow / read-only)');
 	const targets = (st.probe && Array.isArray(st.probe.targets))
 		? st.probe.targets.map(function(t) { return t.ip + ' (' + t.mode + ')'; }).join(', ')
 		: '-';
 
 	const rows = [
 		[_('Service / Memory'), E('span', {}, [
-			renderBadge(_('Running (shadow / read-only)'), true),
+			renderBadge(modeBadge, true),
 			'  v' + (st.version || '?') + ' · RSS ' + fmtNum(st.rss_kb, ' KiB', 0) + ' · up ' + fmtNum(st.uptime_secs, ' s', 0)
 		])],
 		[_('Throughput (WAN)'), 'DL ' + fmtNum(st.rates && st.rates.rx_mbps, ' Mbps', 2) + ' / UL ' + fmtNum(st.rates && st.rates.tx_mbps, ' Mbps', 2)],
@@ -82,6 +88,11 @@ function renderStatusContent(running, st) {
 			' · smooth=' + fmtNum(st.ul && st.ul.smooth_mbps, ' Mbps', 2) +
 			' · peak=' + fmtNum(st.ul && st.ul.peak_mbps, ' Mbps', 2) +
 			' · [' + (st.ul ? st.ul.reason : '-') + ']'],
+		[_('Active Shaping'), st.shaping && st.shaping.active
+			? 'DL=' + fmtNum(st.shaping.dl_applied_mbps, ' Mbps', 2) +
+				' / UL=' + fmtNum(st.shaping.ul_applied_mbps, ' Mbps', 2) +
+				(st.shaping.ifb_created ? ' (ifb created)' : '')
+			: _('Disabled (shadow mode)')],
 		[_('Logging'), 'level=' + ((st.log && st.log.level) || '-') + ' · file=' + ((st.log && st.log.file) || '-')]
 	];
 
@@ -197,6 +208,12 @@ return view.extend({
 		o.default = '250';
 
 		s.option(form.Flag, 'no_probe', _('Disable ICMP probing')).default = '0';
+
+		s.option(form.Flag, 'shape', _('Enable active shaping (V2.1)')).default = '0';
+
+		o = s.option(form.Value, 'min_cap_mbps', _('Shaping safety floor (Mbps)'));
+		o.datatype = 'range(1,10000)';
+		o.default = '5';
 
 		o = s.option(form.ListValue, 'log_level', _('Log level'));
 		o.value('error', 'error');

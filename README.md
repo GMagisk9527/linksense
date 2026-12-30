@@ -4,7 +4,7 @@
 
 Zero-config, link-sensing AQM observer and shadow controller for OpenWrt (`aarch64_cortex-a53`, ImmortalWrt 25.12+), written in **pure Rust (`std` only, zero external crates)**.
 
-`linksense` V1 runs in strictly **read-only (shadow) mode**: it never modifies `tc`, `nftables`, firewall rules, or offloading settings.
+`linksense` defaults to strictly **read-only (shadow) mode**. Starting with **V2.1 (`0.2.0`)**, it also supports opt-in **closed-loop Netlink shaping (`--shape`)** attaching `tbf + fq_codel` on WAN egress and `ifb0` ingress with zero `tc` CLI dependency, automatic cleanup on stop/exit, and HFO/bypass circuit breakers.
 
 ## Why
 
@@ -65,7 +65,9 @@ Output: `target/aarch64-unknown-linux-musl/release/linksense`
 Download the matching `.apk` (`aarch64_cortex-a53` or `x86_64`) from [GitHub Releases](https://github.com/GMagisk9527/linksense/releases) once a `v*` tag is published:
 
 ```sh
-apk add --allow-untrusted linksense-0.1.5-aarch64_cortex-a53.apk luci-app-linksense-0.1.5-all.apk
+apk add --allow-untrusted linksense-0.2.0-aarch64_cortex-a53.apk luci-app-linksense-0.2.0-all.apk
+# Optional for download (ingress) shaping via ifb0 in active mode (--shape):
+apk add kmod-ifb
 ```
 
 The service is disabled by default (`enabled '0'`). Enable it from **Services → LinkSense** (includes Simplified Chinese translation) or via UCI:
@@ -105,6 +107,8 @@ ssh root@<router-ip> 'chmod +x /tmp/linksense && /tmp/linksense --iface wan --du
 | `--log-level <LEVEL>` | Log level: `error`, `warn`, `info`, `debug` | `info` |
 | `--log-max-kb <KB>` | Rotate log file when exceeding `KB` | `128` |
 | `--no-probe` | Disable ICMP probing | off |
+| `--shape` | Enable opt-in closed-loop `tbf+fq_codel` shaping (auto-cleanup & HFO/bypass circuit breaker) | off |
+| `--min-cap-mbps <MBPS>` | Safety floor for active shaping rate in Mbps | `5.0` |
 
 ## Experiment logs
 

@@ -127,6 +127,13 @@ impl Default for ShadowController {
 }
 
 impl ShadowController {
+    pub fn with_min_cap(min_cap_mbps: f64) -> Self {
+        Self {
+            min_cap_mbps: min_cap_mbps.max(1.0),
+            ..Self::default()
+        }
+    }
+
     fn record_active_rate(&mut self, rate_mbps: f64) -> f64 {
         self.active_buf[self.active_idx] = rate_mbps;
         self.active_idx = (self.active_idx + 1) % self.active_buf.len();
