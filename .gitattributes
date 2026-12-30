@@ -1,0 +1,7 @@
+* text=auto eol=lf
+openwrt/Makefile text eol=lf
+openwrt/files/* text eol=lf
+.github/workflows/* text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf

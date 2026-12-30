@@ -58,7 +58,27 @@ cargo build --release --target aarch64-unknown-linux-musl
 
 Output: `target/aarch64-unknown-linux-musl/release/linksense`
 
-## Run on OpenWrt (read-only)
+## Install on OpenWrt 25.12+ (`.apk`)
+
+Download the matching `.apk` (`aarch64_cortex-a53` or `x86_64`) from [GitHub Releases](https://github.com/GMagisk9527/linksense/releases) once a `v*` tag is published:
+
+```sh
+apk add --allow-untrusted linksense-0.1.0-aarch64_cortex-a53.apk
+```
+
+The service is disabled by default (`enabled '0'`). Enable and run it via UCI:
+
+```sh
+uci set linksense.main.enabled='1'
+uci set linksense.main.csv_file='/tmp/linksense.csv'   # optional
+uci commit linksense
+/etc/init.d/linksense enable
+/etc/init.d/linksense start
+```
+
+Packaging skeleton lives in `openwrt/` (`Makefile`, `files/linksense.config`, `files/linksense.init`), and `.github/workflows/release.yml` automatically builds static binaries and OpenWrt 25.12.2 `.apk` packages via the official OpenWrt SDK on `v*` tags or manual `workflow_dispatch`.
+
+## Run standalone on OpenWrt (read-only)
 
 ```sh
 scp -O target/aarch64-unknown-linux-musl/release/linksense root@<router-ip>:/tmp/linksense
