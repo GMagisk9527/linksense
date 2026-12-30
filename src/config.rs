@@ -12,6 +12,7 @@ pub struct Config {
     pub once: bool,
     pub csv: bool,
     pub csv_file: Option<String>,
+    pub status_file: Option<String>,
     pub no_probe: bool,
     pub offload_check_every: u64,
 }
@@ -32,6 +33,7 @@ impl Default for Config {
             once: false,
             csv: false,
             csv_file: None,
+            status_file: None,
             no_probe: false,
             offload_check_every: 40,
         }
@@ -56,6 +58,7 @@ OPTIONS:
   --once                  Print startup checks + one sample (2 intervals) and exit
   --csv                   Output CSV rows to stdout
   --csv-file <PATH>       Also write CSV rows to PATH
+  --status-file <PATH>    Atomically write live JSON status to PATH (~1 Hz)
   --no-probe              Skip ICMP probing (stats + qdisc + offload checks only)
   -h, --help              Show this help message
 ",
@@ -121,6 +124,9 @@ pub fn parse_args() -> Result<Config, String> {
             }
             "--csv-file" => {
                 cfg.csv_file = Some(args.next().ok_or("missing value for --csv-file")?);
+            }
+            "--status-file" => {
+                cfg.status_file = Some(args.next().ok_or("missing value for --status-file")?);
             }
             "--once" => cfg.once = true,
             "--csv" => cfg.csv = true,

@@ -73,13 +73,21 @@ jobs:
           BIN_PATH="${GITHUB_WORKSPACE}/target/${{ matrix.rust_target }}/release/linksense"
           cp -r "${GITHUB_WORKSPACE}/openwrt" /tmp/sdk/package/linksense
           cp "${GITHUB_WORKSPACE}/LICENSE" /tmp/sdk/package/linksense/LICENSE
+          cp -r "${GITHUB_WORKSPACE}/luci-app-linksense" /tmp/sdk/package/luci-app-linksense
+          cp "${GITHUB_WORKSPACE}/LICENSE" /tmp/sdk/package/luci-app-linksense/LICENSE
           cd /tmp/sdk
           echo "CONFIG_PACKAGE_linksense=m" >> .config
+          echo "CONFIG_PACKAGE_luci-app-linksense=m" >> .config
           make defconfig
           make package/linksense/compile \
             V=s \
             PKG_VERSION="${{ steps.ver.outputs.version }}" \
             LINKSENSE_BIN="${BIN_PATH}"
+          if [ "${{ matrix.arch }}" = "aarch64_cortex-a53" ]; then
+            make package/luci-app-linksense/compile \
+              V=s \
+              PKG_VERSION="${{ steps.ver.outputs.version }}"
+          fi
 
       - name: Collect artifacts
         run: |
@@ -87,11 +95,20 @@ jobs:
           cp "target/${{ matrix.rust_target }}/release/linksense" "dist/linksense-${{ steps.ver.outputs.version }}-${{ matrix.rust_target }}"
           APK_FILE="$(find /tmp/sdk/bin/packages -name 'linksense*.apk' | head -n1)"
           if [ -z "$APK_FILE" ]; then
-            echo "ERROR: built .apk not found" >&2
+            echo "ERROR: built linksense .apk not found" >&2
             find /tmp/sdk/bin -maxdepth 5 >&2 || true
             exit 1
           fi
           cp "$APK_FILE" "dist/linksense-${{ steps.ver.outputs.version }}-${{ matrix.arch }}.apk"
+          if [ "${{ matrix.arch }}" = "aarch64_cortex-a53" ]; then
+            LUCI_APK="$(find /tmp/sdk/bin/packages -name 'luci-app-linksense*.apk' | head -n1)"
+            if [ -z "$LUCI_APK" ]; then
+              echo "ERROR: built luci-app-linksense .apk not found" >&2
+              find /tmp/sdk/bin -maxdepth 5 >&2 || true
+              exit 1
+            fi
+            cp "$LUCI_APK" "dist/luci-app-linksense-${{ steps.ver.outputs.version }}-all.apk"
+          fi
           ls -lh dist/
 
       - uses: actions/upload-artifact@v4

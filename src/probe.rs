@@ -225,6 +225,20 @@ pub mod platform {
             })
         }
 
+        pub fn target_capabilities(&self) -> Vec<(Ipv4Addr, &'static str)> {
+            self.targets
+                .iter()
+                .map(|t| {
+                    let mode = match t.supports_ts {
+                        Some(true) => "ts",
+                        Some(false) => "echo",
+                        None => "pending",
+                    };
+                    (t.ip, mode)
+                })
+                .collect()
+        }
+
         pub fn probe_once(&mut self) -> ProbeSample {
             let mut sent_info = Vec::with_capacity(self.targets.len());
             let start = Instant::now();
@@ -326,6 +340,9 @@ pub mod platform {
                         let tx = u32::from_be_bytes([icmp[16], icmp[17], icmp[18], icmp[19]]);
                         let ul_raw = ts_diff_ms(rx, orig);
                         let dl_raw = ts_diff_ms(recv_utc, tx);
+                        if t.supports_ts != Some(true) {
+                            eprintln!("info: reflector {} confirmed ICMP Timestamp (OWD)", t.ip);
+                        }
                         t.supports_ts = Some(true);
                         t.ts_misses = 0;
                         ul_deltas.push(t.ul_base.update(ul_raw));
@@ -350,6 +367,7 @@ pub mod platform {
                     if t.supports_ts != Some(true) {
                         t.ts_misses = t.ts_misses.saturating_add(1);
                         if t.ts_misses >= 3 {
+                            eprintln!("info: reflector {} ignored ICMP Timestamp; falling back to Echo RTT", t.ip);
                             t.supports_ts = Some(false);
                         }
                     }
@@ -390,6 +408,10 @@ pub mod platform {
                 io::ErrorKind::Unsupported,
                 "raw ICMP probing is only supported on Linux",
             ))
+        }
+
+        pub fn target_capabilities(&self) -> Vec<(Ipv4Addr, &'static str)> {
+            Vec::new()
         }
 
         pub fn probe_once(&mut self) -> ProbeSample {

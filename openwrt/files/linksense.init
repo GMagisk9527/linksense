@@ -7,7 +7,7 @@ STOP=10
 PROG=/usr/sbin/linksense
 
 start_service() {
-	local enabled iface ifb targets interval_ms probe_timeout_ms csv_file no_probe
+	local enabled iface ifb targets interval_ms probe_timeout_ms csv_file status_file no_probe
 
 	config_load linksense
 	config_get_bool enabled main enabled 0
@@ -19,7 +19,10 @@ start_service() {
 	config_get interval_ms main interval_ms '250'
 	config_get probe_timeout_ms main probe_timeout_ms '120'
 	config_get csv_file main csv_file ''
+	config_get status_file main status_file '/var/run/linksense/status.json'
 	config_get_bool no_probe main no_probe 0
+
+	[ -n "$status_file" ] && mkdir -p "$(dirname "$status_file")"
 
 	procd_open_instance
 	procd_set_param command "$PROG"
@@ -29,11 +32,19 @@ start_service() {
 	procd_append_param command --interval-ms "$interval_ms"
 	procd_append_param command --probe-timeout-ms "$probe_timeout_ms"
 	[ "$no_probe" -eq 1 ] && procd_append_param command --no-probe
+	[ -n "$status_file" ] && procd_append_param command --status-file "$status_file"
 	[ -n "$csv_file" ] && procd_append_param command --csv-file "$csv_file"
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 0
 	procd_set_param stderr 1
 	procd_close_instance
+}
+
+stop_service() {
+	local status_file
+	config_load linksense
+	config_get status_file main status_file '/var/run/linksense/status.json'
+	[ -n "$status_file" ] && rm -f "$status_file" "${status_file}.tmp"
 }
 
 service_triggers() {

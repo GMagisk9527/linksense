@@ -39,7 +39,7 @@ flowchart LR
   - Sends **ICMP Type 13 (Timestamp Request)** to split uplink/downlink `ΔOWD`
   - Automatically falls back to **ICMP Type 8 (Echo Request)** RTT per target if Type 13 is dropped
   - Tracks minimum `Δ` across healthy reflectors with fast-down / slow-up baseline tracking
-- **Shadow bottleneck-capture state machine**: logs `FREE` / `LOCKED`, suggested cap (Mbps), and auditable reason tags to stdout and optional CSV.
+- **Shadow bottleneck-capture state machine (V1.1)**: captures using a 4-sample smoothed active-rate window (dampens ISP start bursts), holds learned caps longer across intermittent traffic while remembering `last_cap`, logs auditable reasons to stdout/CSV, and atomically writes optional `--status-file` JSON (~1 Hz) for LuCI.
 
 ## Offload compatibility
 
@@ -65,10 +65,10 @@ Output: `target/aarch64-unknown-linux-musl/release/linksense`
 Download the matching `.apk` (`aarch64_cortex-a53` or `x86_64`) from [GitHub Releases](https://github.com/GMagisk9527/linksense/releases) once a `v*` tag is published:
 
 ```sh
-apk add --allow-untrusted linksense-0.1.0-aarch64_cortex-a53.apk
+apk add --allow-untrusted linksense-0.1.1-aarch64_cortex-a53.apk luci-app-linksense-0.1.1-all.apk
 ```
 
-The service is disabled by default (`enabled '0'`). Enable and run it via UCI:
+The service is disabled by default (`enabled '0'`). Enable it from **Services → LinkSense** in LuCI or via UCI:
 
 ```sh
 uci set linksense.main.enabled='1'
@@ -100,6 +100,7 @@ ssh root@<router-ip> 'chmod +x /tmp/linksense && /tmp/linksense --iface wan --du
 | `--once` | Print startup checks + one sample and exit | off |
 | `--csv` | Print CSV rows to stdout | off |
 | `--csv-file <PATH>` | Write CSV rows to `PATH` | none |
+| `--status-file <PATH>` | Atomically write live JSON status (~1 Hz) to `PATH` | none |
 | `--no-probe` | Disable ICMP probing | off |
 
 ## Experiment logs

@@ -39,7 +39,7 @@ flowchart LR
   - 优先发送 **ICMP Type 13（时间戳请求）** 拆分上下行 `ΔOWD`
   - 目标不响应 Type 13 时，自动按目标回退 **ICMP Type 8（Echo 请求）** 测 RTT
   - 取健康反射点中的最小 `Δ`，配合快降慢升的基线追踪抑制单点抖动
-- **免手填影子状态机**：输出 `FREE` / `LOCKED`、建议上限（Mbps）和可审计的原因标签，支持终端输出与 CSV 记录。
+- **免手填影子状态机（V1.1）**：使用 4 拍活跃速率平滑窗口做初始捕获（抑制运营商令牌桶起速突发）、延长空闲保持并记住 `last_cap`，支持终端/CSV 审计日志以及 `--status-file` 原子 JSON 输出（约 `1 Hz`，供 LuCI 读取）。
 
 ## 分载兼容性
 
@@ -52,10 +52,10 @@ flowchart LR
 发布 `v*` tag 后，可在 [GitHub Releases](https://github.com/GMagisk9527/linksense/releases) 下载对应架构的 `.apk`（`aarch64_cortex-a53` 或 `x86_64`）：
 
 ```sh
-apk add --allow-untrusted linksense-0.1.0-aarch64_cortex-a53.apk
+apk add --allow-untrusted linksense-0.1.1-aarch64_cortex-a53.apk luci-app-linksense-0.1.1-all.apk
 ```
 
-安装后默认关闭（`enabled '0'`），可通过 UCI 启用：
+安装后默认关闭（`enabled '0'`），可在 LuCI 后台 **「服务 → LinkSense」** 或通过 UCI 启用：
 
 ```sh
 uci set linksense.main.enabled='1'
@@ -100,6 +100,7 @@ ssh root@<路由器IP> 'chmod +x /tmp/linksense && /tmp/linksense --iface wan --
 | `--once` | 打印启动检测与 1 拍样本后退出 | 关闭 |
 | `--csv` | 向标准输出打印 CSV 行 | 关闭 |
 | `--csv-file <PATH>` | 同时将 CSV 写入指定文件 | 无 |
+| `--status-file <PATH>` | 原子写入实时状态 JSON（约 `1 Hz`） | 无 |
 | `--no-probe` | 关闭 ICMP 探测 | 关闭 |
 
 ## 实验记录

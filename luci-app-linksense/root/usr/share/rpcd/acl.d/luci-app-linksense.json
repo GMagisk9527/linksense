@@ -1,0 +1,17 @@
+{
+	"luci-app-linksense": {
+		"description": "Grant access to LinkSense live status and UCI configuration",
+		"read": {
+			"file": {
+				"/var/run/linksense/status.json": [ "read" ]
+			},
+			"ubus": {
+				"service": [ "list" ]
+			},
+			"uci": [ "linksense" ]
+		},
+		"write": {
+			"uci": [ "linksense" ]
+		}
+	}
+}
