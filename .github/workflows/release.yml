@@ -94,8 +94,9 @@ jobs:
               V=s \
               PKG_VERSION="${{ steps.ver.outputs.version }}" \
               PO2LMO=/tmp/luci/modules/luci-base/src/po2lmo
-            test -s /tmp/sdk/build_dir/target-aarch64_cortex-a53_musl/luci-app-linksense-${{ steps.ver.outputs.version }}/linksense.zh-cn.lmo
-            ls -lh /tmp/sdk/build_dir/target-aarch64_cortex-a53_musl/luci-app-linksense-${{ steps.ver.outputs.version }}/linksense.zh-cn.lmo
+            LMO_PATH="/tmp/sdk/build_dir/target-aarch64_cortex-a53_musl/luci-app-linksense-${{ steps.ver.outputs.version }}/.pkgdir/luci-app-linksense/usr/lib/lua/luci/i18n/linksense.zh-cn.lmo"
+            test -s "$LMO_PATH"
+            ls -lh "$LMO_PATH"
           fi
 
       - name: Collect artifacts
