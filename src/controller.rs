@@ -1,4 +1,4 @@
-//! Zero-config dual-signal bottleneck-capture state machine (V2.4, daily-use debounce).
+//! Zero-config dual-signal bottleneck-capture state machine (V2.5, stale-cap & tail guards).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkMode {
@@ -196,6 +196,9 @@ impl ShadowController {
                         if next >= target {
                             self.mode = LinkMode::Free;
                             self.cap_mbps = None;
+                            // Clear stale caps so an old low capture cannot poison a fresh download.
+                            self.last_cap_mbps = None;
+                            self.bloat_ceiling_mbps = None;
                             "relax_to_free"
                         } else {
                             self.cap_mbps = Some(next);
@@ -245,6 +248,12 @@ impl ShadowController {
             let basis = smooth.min(inp.rate_mbps);
             let reason = match self.mode {
                 LinkMode::Free => {
+                    // Ignore draining-tail ticks where instantaneous rate drops sharply
+                    // below the recent active mean (e.g. download finishing while ISP queue drains).
+                    if self.active_len >= 2 && inp.rate_mbps < smooth * 0.4 {
+                        self.capture_streak = 0;
+                        return self.decision("free_draining");
+                    }
                     // Require 3 consecutive congested ticks (~0.75 s) before entering
                     // LOCKED so single-tick web bursts or ICMP jitter do not throttle
                     // an otherwise healthy line during light daily browsing.
@@ -701,6 +710,83 @@ mod tests {
         }
         assert_eq!(d3.mode, LinkMode::Locked);
         assert_eq!(d3.reason, "capture_isp_bloat");
+    }
+
+    #[test]
+    fn ignores_draining_tail_and_clears_stale_cap_on_relax_to_free() {
+        let mut c = ShadowController::with_min_cap(5.0);
+        // Active ~100M download before trailing off to 12M tail with lingering bloat.
+        for _ in 0..3 {
+            c.step(DirectionInput {
+                rate_mbps: 100.0,
+                peer_rate_mbps: 2.0,
+                delay_delta_ms: Some(1.0),
+                has_local_qdisc: true,
+                local_backlog_bytes: 0,
+                local_drops_delta: 0,
+            });
+        }
+        let tail = c.step(DirectionInput {
+            rate_mbps: 12.04,
+            peer_rate_mbps: 0.5,
+            delay_delta_ms: Some(16.6),
+            has_local_qdisc: true,
+            local_backlog_bytes: 0,
+            local_drops_delta: 0,
+        });
+        assert_eq!(tail.mode, LinkMode::Free);
+        assert_eq!(tail.reason, "free_draining");
+        assert!(tail.last_cap_mbps.is_none());
+
+        // Lock legitimately at ~15M, then idle all the way to relax_to_free.
+        let mut c2 = ShadowController::with_min_cap(5.0);
+        for _ in 0..3 {
+            c2.step(DirectionInput {
+                rate_mbps: 12.0,
+                peer_rate_mbps: 0.5,
+                delay_delta_ms: Some(25.0),
+                has_local_qdisc: true,
+                local_backlog_bytes: 0,
+                local_drops_delta: 0,
+            });
+        }
+        assert!(c2.decision("chk").last_cap_mbps.is_some());
+        let mut freed = false;
+        for _ in 0..400 {
+            let d = c2.step(DirectionInput {
+                rate_mbps: 0.1,
+                peer_rate_mbps: 0.0,
+                delay_delta_ms: Some(0.0),
+                has_local_qdisc: true,
+                local_backlog_bytes: 0,
+                local_drops_delta: 0,
+            });
+            if d.reason == "relax_to_free" {
+                freed = true;
+                assert!(d.last_cap_mbps.is_none());
+                break;
+            }
+        }
+        assert!(freed, "expected controller to relax back to FREE");
+
+        // Fresh 100M download must not be clamped to the old ~10.6M cap.
+        let mut fresh = c2.decision("chk");
+        for _ in 0..3 {
+            fresh = c2.step(DirectionInput {
+                rate_mbps: 100.0,
+                peer_rate_mbps: 2.5,
+                delay_delta_ms: Some(35.0),
+                has_local_qdisc: true,
+                local_backlog_bytes: 0,
+                local_drops_delta: 0,
+            });
+        }
+        assert_eq!(fresh.mode, LinkMode::Locked);
+        assert!(
+            fresh.cap_mbps.unwrap() > 80.0,
+            "stale cap poisoned fresh download: {:?}",
+            fresh.cap_mbps
+        );
     }
 
     #[test]

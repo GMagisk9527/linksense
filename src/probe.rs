@@ -93,6 +93,16 @@ impl BaselineTracker {
     }
 }
 
+/// Returns true only when it is valid to count a missing ICMP Timestamp reply
+/// toward Echo RTT fallback (never while the entire link is offline at boot).
+pub fn should_count_ts_miss(
+    supports_ts: Option<bool>,
+    got_reply: bool,
+    any_reply_this_tick: bool,
+) -> bool {
+    any_reply_this_tick && !got_reply && supports_ts != Some(true)
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProbeSample {
     pub ul_owd_delta_ms: Option<f64>,
@@ -242,6 +252,15 @@ pub mod platform {
                 .collect()
         }
 
+        pub fn reset_ts_detection(&mut self) {
+            for t in &mut self.targets {
+                if t.supports_ts == Some(false) {
+                    t.supports_ts = None;
+                    t.ts_misses = 0;
+                }
+            }
+        }
+
         pub fn probe_once(
             &mut self,
             dl_loaded: bool,
@@ -368,11 +387,13 @@ pub mod platform {
                 }
             }
 
-            // Fall back to Echo Request if a reflector ignores ICMP Timestamp repeatedly.
+            // Fall back to Echo Request only when the network is reachable this tick,
+            // so cold-boot offline windows never permanently lock Type-13 targets to Echo.
+            let any_reply = !rtts.is_empty();
             for (idx, _, use_ts, _, got) in sent_info {
-                if use_ts && !got {
+                if use_ts {
                     let t = &mut self.targets[idx];
-                    if t.supports_ts != Some(true) {
+                    if should_count_ts_miss(t.supports_ts, got, any_reply) {
                         t.ts_misses = t.ts_misses.saturating_add(1);
                         if t.ts_misses >= 3 {
                             events.push((t.ip, "warn", "ignored ICMP Timestamp (3 misses); falling back to Echo RTT".to_string()));
@@ -424,6 +445,8 @@ pub mod platform {
         pub fn target_capabilities(&self) -> Vec<(Ipv4Addr, &'static str)> {
             Vec::new()
         }
+
+        pub fn reset_ts_detection(&mut self) {}
 
         pub fn probe_once(
             &mut self,
@@ -482,5 +505,14 @@ mod tests {
         // Idle samples allow gentle recalibration for route/clock drift.
         let idle_delta = b.update_gated(30.0, true);
         assert!(idle_delta < 16.7 && idle_delta > 16.5);
+    }
+
+    #[test]
+    fn skips_ts_miss_when_link_is_offline_at_boot() {
+        assert!(!should_count_ts_miss(None, false, false));
+        assert!(!should_count_ts_miss(Some(false), false, false));
+        assert!(should_count_ts_miss(None, false, true));
+        assert!(!should_count_ts_miss(Some(true), false, true));
+        assert!(!should_count_ts_miss(None, true, true));
     }
 }

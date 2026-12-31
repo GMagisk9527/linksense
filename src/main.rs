@@ -510,7 +510,10 @@ fn main() {
                 }
             } else {
                 if silent_probe_streak >= 12 {
-                    log.info("probe", &format!("reflectors recovered after {silent_probe_streak} silent ticks"));
+                    log.info("probe", &format!("reflectors recovered after {silent_probe_streak} silent ticks; retrying ICMP Timestamp detection"));
+                    if let Some(p) = prober.as_mut() {
+                        p.reset_ts_detection();
+                    }
                 }
                 silent_probe_streak = 0;
             }
@@ -746,7 +749,12 @@ fn main() {
                     } else {
                         format!("{target_dl:.2}M")
                     };
-                    log.info("shape", &format!("DL tbf rate -> {label} ({})", dl_dec.reason));
+                    let lvl = if dl_dec.reason == "relax_idle" {
+                        LogLevel::Debug
+                    } else {
+                        LogLevel::Info
+                    };
+                    log.log(lvl, "shape", &format!("DL tbf rate -> {label} ({})", dl_dec.reason));
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -760,7 +768,12 @@ fn main() {
                     } else {
                         format!("{target_ul:.2}M")
                     };
-                    log.info("shape", &format!("UL tbf rate -> {label} ({})", ul_dec.reason));
+                    let lvl = if ul_dec.reason == "relax_idle" {
+                        LogLevel::Debug
+                    } else {
+                        LogLevel::Info
+                    };
+                    log.log(lvl, "shape", &format!("UL tbf rate -> {label} ({})", ul_dec.reason));
                 }
                 Ok(false) => {}
                 Err(e) => {
