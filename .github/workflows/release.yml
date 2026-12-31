@@ -27,11 +27,11 @@ jobs:
         include:
           - arch: aarch64_cortex-a53
             rust_target: aarch64-unknown-linux-musl
-            sdk_url: https://downloads.openwrt.org/releases/25.12.2/targets/mediatek/filogic/openwrt-sdk-25.12.2-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+            sdk_path: releases/25.12.2/targets/mediatek/filogic/openwrt-sdk-25.12.2-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
             sdk_sha256: 56e60bb1bfac3eb379cbabc3fff126ac2b749b746b007268b27aba2df9d31a4f
           - arch: x86_64
             rust_target: x86_64-unknown-linux-musl
-            sdk_url: https://downloads.openwrt.org/releases/25.12.2/targets/x86/64/openwrt-sdk-25.12.2-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+            sdk_path: releases/25.12.2/targets/x86/64/openwrt-sdk-25.12.2-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
             sdk_sha256: 4abb32a6dd05f80c24fc1a487a94b1f5f0a5d4cd560ff3dd8c1bf77793a2d5dc
 
     steps:
@@ -61,11 +61,34 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential file gawk gettext libncurses-dev python3 rsync unzip zlib1g-dev zstd
 
+      - name: Cache OpenWrt 25.12.2 SDK
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/sdk.tar.zst
+          key: openwrt-sdk-25.12.2-${{ matrix.arch }}-${{ matrix.sdk_sha256 }}
+
       - name: Download and verify OpenWrt 25.12.2 SDK
         run: |
           mkdir -p /tmp/sdk
-          curl -fsSL -o /tmp/sdk.tar.zst "${{ matrix.sdk_url }}"
-          echo "${{ matrix.sdk_sha256 }}  /tmp/sdk.tar.zst" | sha256sum -c -
+          if [ ! -f /tmp/sdk.tar.zst ] || ! echo "${{ matrix.sdk_sha256 }}  /tmp/sdk.tar.zst" | sha256sum -c -; then
+            rm -f /tmp/sdk.tar.zst
+            DOWNLOADED=0
+            for base in "https://downloads.openwrt.org" "https://mirrors.tuna.tsinghua.edu.cn/openwrt"; do
+              URL="${base}/${{ matrix.sdk_path }}"
+              echo "Trying ${URL}"
+              if curl -fSL --http1.1 --connect-timeout 20 --max-time 300 --retry 2 --retry-delay 5 -o /tmp/sdk.tar.zst "${URL}" \
+                && echo "${{ matrix.sdk_sha256 }}  /tmp/sdk.tar.zst" | sha256sum -c -; then
+                DOWNLOADED=1
+                break
+              fi
+              rm -f /tmp/sdk.tar.zst
+            done
+            if [ "${DOWNLOADED}" -ne 1 ]; then
+              echo "ERROR: failed to download verified OpenWrt SDK" >&2
+              exit 1
+            fi
+          fi
           tar --zstd -xf /tmp/sdk.tar.zst -C /tmp/sdk --strip-components=1
 
       - name: Package .apk with OpenWrt SDK
